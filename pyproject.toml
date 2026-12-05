@@ -39,10 +39,18 @@ Repository = "https://github.com/VelVet8418/tripverify"
 Issues = "https://github.com/VelVet8418/tripverify/issues"
 
 [project.optional-dependencies]
+# The HTTP client lives here, never in `dependencies`. "The judgment kernel
+# calls no language model and touches no network" is a load-bearing claim, and
+# a transitive httpx in the base install would quietly weaken it.
+runner = [
+    "httpx>=0.27",
+]
 dev = [
     "pytest>=8.0",
+    "pytest-asyncio>=0.23",
     "hypothesis>=6.100",
     "mypy>=1.10",
+    "httpx>=0.27",
 ]
 
 [project.scripts]
@@ -67,6 +75,7 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+asyncio_mode = "auto"
 
 [tool.mypy]
 python_version = "3.12"
