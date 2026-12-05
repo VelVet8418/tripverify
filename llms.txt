@@ -1,0 +1,54 @@
+# tripverify
+
+> Travel itinerary constraint checking with a five-state verdict space.
+> When a check cannot be decided from available data, it returns UNDECIDABLE
+> instead of being rounded to pass or fail.
+
+tripverify validates whether a travel itinerary satisfies constraints such as
+budget totals, temporal self-consistency, transit feasibility, logical
+contradictions and named must-visit POIs. The judgment kernel is deterministic:
+it calls no language model and makes no network request, so the same plan under
+the same ruleset version always yields the same verdicts.
+
+## Verdict states
+
+- SATISFIED: evidence shows the constraint holds.
+- VIOLATED: evidence shows it is broken.
+- UNDECIDABLE: the data needed to decide is missing.
+- NOT_APPLICABLE: the constraint does not apply to this plan.
+- ERROR: the checker itself failed. Kept distinct from UNDECIDABLE so that
+  harness bugs are not disguised as data gaps.
+
+UNDECIDABLE is never silently folded into another state. Aggregate scores are
+always reported under three conventions (strict, lenient, scoped) because the
+choice of convention changes the ranking.
+
+## Why it exists
+
+Published itinerary verifiers are forced by a boolean verdict space to guess
+when data is absent, and they guess in both directions. Treating missing data
+as a pass rewards models that omit information; treating it as a failure
+charges models for the harness's own gaps.
+
+## Quick start
+
+    pip install tripverify
+
+    from tripverify.models import Plan, Activity, Money
+    from tripverify.constraints.base import verify_all
+    for v in verify_all(plan):
+        print(v.state, v.constraint_id)
+
+CLI: `tripverify verify plan.json [--format json] [--constraints a,b]`
+Exit codes: 0 clean, 1 violated, 2 run not valid, 64 bad usage.
+
+## Extending
+
+Constraints and data providers are registered through the entry point groups
+`tripverify.constraints` and `tripverify.providers`. A provider signals absent
+data by returning `NoData`; raising an exception is reported as ERROR instead.
+
+## Docs
+
+- README.md: overview and examples
+- LICENSE: Apache-2.0
