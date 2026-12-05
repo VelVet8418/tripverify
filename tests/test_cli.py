@@ -1,0 +1,406 @@
+"""Tests for the ``tripverify verify`` command line interface.
+
+The CLI is the reproducibility surface of the library: whatever it prints is
+what ends up in a paper's results table. Three things are therefore pinned by
+tests rather than left to convention:
+
+* all **three pass-rate conventions** appear in every output format -- a
+  single headline number is exactly the summarisation this library rejects;
+* ``--format json`` emits **strict RFC 8259 JSON** (``NaN`` rendered as
+  ``null``), so a downstream parser cannot choke or, worse, silently read a
+  bare ``NaN`` token as a number;
+* **exit codes** are stable: ``0`` clean, ``1`` violation, ``2`` invalid run,
+  ``64`` usage error.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping
+from datetime import time
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tripverify import cli
+from tripverify.constraints.base import Constraint
+from tripverify.models import Activity, Money, Plan
+from tripverify.providers import Provider
+from tripverify.verdict import SEMANTICS_VERSION, Evidence, Verdict, VerdictState
+
+FIXTURES = Path(__file__).parent / "fixtures"
+CT_SAMPLE = str(FIXTURES / "ct_sample.json")
+TP_SAMPLE = str(FIXTURES / "tp_sample.json")
+
+
+def write_plan(tmp_path: Path, plan: Plan, name: str = "plan.json") -> str:
+    path = tmp_path / name
+    path.write_text(plan.to_json(), encoding="utf-8")
+    return str(path)
+
+
+def satisfying_plan() -> Plan:
+    return Plan(
+        days=1,
+        budget=Money(amount=Decimal("500")),
+        activities=[
+            Activity(
+                poi_name="鼓浪屿",
+                day=1,
+                start=time(9, 0),
+                end=time(12, 0),
+                cost=Money(amount=Decimal("35")),
+            )
+        ],
+    )
+
+
+def overspent_plan() -> Plan:
+    return Plan(
+        days=1,
+        budget=Money(amount=Decimal("10")),
+        activities=[
+            Activity(
+                poi_name="鼓浪屿",
+                day=1,
+                start=time(9, 0),
+                end=time(12, 0),
+                cost=Money(amount=Decimal("350")),
+            )
+        ],
+    )
+
+
+class Boom(Constraint):
+    """A checker that always explodes, to drive the error rate above 1%."""
+
+    constraint_id = "boom"
+
+    def check(self, plan: Plan, providers: Mapping[str, Provider]) -> Verdict:
+        raise ValueError("boom")
+
+
+class AlwaysSatisfied(Constraint):
+    constraint_id = "always_satisfied"
+
+    def check(self, plan: Plan, providers: Mapping[str, Provider]) -> Verdict:
+        return Verdict(
+            constraint_id=self.constraint_id,
+            state=VerdictState.SATISFIED,
+            evidence=Evidence(rationale="ok"),
+        )
+
+
+# --------------------------------------------------------------------------
+# three conventions
+# --------------------------------------------------------------------------
+
+
+def test_cli_verify_outputs_three_conventions(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cli.main(["verify", CT_SAMPLE, "--format", "json"])
+    out: dict[str, Any] = json.loads(capsys.readouterr().out)
+    assert {"strict", "lenient", "scoped"} <= out["aggregation"].keys()
+
+
+def test_text_output_names_all_three_conventions(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cli.main(["verify", CT_SAMPLE])
+    out = capsys.readouterr().out
+    for name in ("strict", "lenient", "scoped"):
+        assert name in out
+    assert "decidability" in out
+    assert "error_rate" in out
+
+
+def test_text_output_lists_every_verdict_state(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cli.main(["verify", CT_SAMPLE])
+    out = capsys.readouterr().out
+    # ct_sample has no budget -> NOT_APPLICABLE, and no routing provider ->
+    # UNDECIDABLE. Neither may be hidden from the human-readable report.
+    assert "NOT_APPLICABLE" in out
+    assert "UNDECIDABLE" in out
+
+
+# --------------------------------------------------------------------------
+# JSON shape
+# --------------------------------------------------------------------------
+
+
+def test_json_output_is_parseable_and_complete(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cli.main(["verify", CT_SAMPLE, "--format", "json"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["semantics_version"] == SEMANTICS_VERSION
+    assert re.fullmatch(r"[0-9a-f]{64}", out["ruleset_sha256"])
+    assert out["adapter"] == "chinatravel"
+    assert isinstance(out["verdicts"], list) and out["verdicts"]
+    first = out["verdicts"][0]
+    assert {"constraint_id", "state", "evidence"} <= first.keys()
+    assert {"elements", "source_values", "rationale", "provider_version"} <= first[
+        "evidence"
+    ].keys()
+    assert out["exit_code"] == 0
+
+
+def test_json_output_rejects_bare_nan_token(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Only transit_feasibility, with no routing provider -> all UNDECIDABLE,
+    # so the scoped denominator is empty and the rate is NaN. A bare `NaN`
+    # literal is not valid JSON; it must be serialised as null.
+    cli.main(
+        ["verify", CT_SAMPLE, "--format", "json", "--constraints", "transit_feasibility"]
+    )
+    raw = capsys.readouterr().out
+    assert "NaN" not in raw
+    parsed = json.loads(raw)
+    assert parsed["aggregation"]["scoped"] is None
+    assert parsed["aggregation"]["strict"] == 0.0
+    assert parsed["aggregation"]["lenient"] == 1.0
+
+
+def test_json_output_records_lost_fields(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cli.main(["verify", TP_SAMPLE, "--format", "json"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["adapter"] == "travelplanner"
+    assert out["lost_fields"]  # conversion is lossy and says so
+
+
+def test_output_is_deterministic(capsys: pytest.CaptureFixture[str]) -> None:
+    cli.main(["verify", CT_SAMPLE, "--format", "json"])
+    first = capsys.readouterr().out
+    cli.main(["verify", CT_SAMPLE, "--format", "json"])
+    assert capsys.readouterr().out == first
+
+
+# --------------------------------------------------------------------------
+# adapters
+# --------------------------------------------------------------------------
+
+
+def test_adapter_is_auto_detected_for_both_formats(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cli.main(["verify", CT_SAMPLE, "--format", "json"])
+    assert json.loads(capsys.readouterr().out)["adapter"] == "chinatravel"
+    cli.main(["verify", TP_SAMPLE, "--format", "json"])
+    assert json.loads(capsys.readouterr().out)["adapter"] == "travelplanner"
+
+
+def test_explicit_adapter_flag_is_honoured(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cli.main(["verify", TP_SAMPLE, "--format", "json", "--adapter", "travelplanner"])
+    assert json.loads(capsys.readouterr().out)["adapter"] == "travelplanner"
+
+
+def test_canonical_plan_file_needs_no_adapter(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = write_plan(tmp_path, satisfying_plan())
+    cli.main(["verify", path, "--format", "json"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["adapter"] == "canonical"
+    assert out["lost_fields"] == []
+
+
+def test_wrong_adapter_is_reported_not_crashed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = write_plan(tmp_path, satisfying_plan())
+    code = cli.main(["verify", path, "--adapter", "travelplanner"])
+    assert code == cli.EXIT_USAGE
+    assert "travelplanner" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------
+# exit codes
+# --------------------------------------------------------------------------
+
+
+def test_exit_zero_when_nothing_violated(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = write_plan(tmp_path, satisfying_plan())
+    assert cli.main(["verify", path, "--constraints", "budget_total"]) == cli.EXIT_OK
+
+
+def test_exit_one_when_a_constraint_is_violated(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = write_plan(tmp_path, overspent_plan())
+    code = cli.main(["verify", path, "--constraints", "budget_total"])
+    assert code == cli.EXIT_VIOLATION == 1
+    assert "VIOLATED" in capsys.readouterr().out
+
+
+def test_exit_two_when_run_is_invalid(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(cli, "default_constraints", lambda: [Boom()])
+    path = write_plan(tmp_path, satisfying_plan())
+    code = cli.main(["verify", path])
+    assert code == cli.EXIT_RUN_INVALID == 2
+    assert "ERROR" in capsys.readouterr().out
+
+
+def test_invalid_run_outranks_violation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # A run whose checkers crashed cannot be trusted to have found *all* the
+    # violations, so "untrustworthy" is the more important signal.
+    monkeypatch.setattr(cli, "default_constraints", lambda: [Boom()])
+    path = write_plan(tmp_path, overspent_plan())
+    assert cli.main(["verify", path]) == cli.EXIT_RUN_INVALID
+
+
+def test_exit_zero_on_clean_run_with_injected_constraint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(cli, "default_constraints", lambda: [AlwaysSatisfied()])
+    path = write_plan(tmp_path, satisfying_plan())
+    assert cli.main(["verify", path]) == cli.EXIT_OK
+
+
+# --------------------------------------------------------------------------
+# usage errors
+# --------------------------------------------------------------------------
+
+
+def test_missing_plan_file_is_usage_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code = cli.main(["verify", str(tmp_path / "nope.json")])
+    assert code == cli.EXIT_USAGE == 64
+    assert "nope.json" in capsys.readouterr().err
+
+
+def test_malformed_json_is_usage_error_not_traceback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "bad.json"
+    path.write_text("{not json", encoding="utf-8")
+    assert cli.main(["verify", str(path)]) == cli.EXIT_USAGE
+    assert "Traceback" not in capsys.readouterr().err
+
+
+def test_unknown_constraint_name_lists_the_known_ones(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code = cli.main(["verify", CT_SAMPLE, "--constraints", "no_such_constraint"])
+    assert code == cli.EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "no_such_constraint" in err
+    assert "budget_total" in err  # the available names are shown
+
+
+def test_argparse_usage_error_uses_the_dedicated_code() -> None:
+    # argparse's own default is 2, which would be indistinguishable from
+    # "the run was invalid". It must be remapped.
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["verify"])  # missing required positional
+    assert excinfo.value.code == cli.EXIT_USAGE
+
+
+def test_no_subcommand_is_usage_error(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main([]) == cli.EXIT_USAGE
+
+
+def test_empty_constraint_selection_is_usage_error(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert cli.main(["verify", CT_SAMPLE, "--constraints", " , "]) == cli.EXIT_USAGE
+
+
+# --------------------------------------------------------------------------
+# help text
+# --------------------------------------------------------------------------
+
+
+def test_help_documents_every_exit_code(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["verify", "--help"])
+    assert excinfo.value.code == 0
+    out = capsys.readouterr().out
+    assert "exit code" in out.lower()
+    for fragment in ("0", "1", "2", "64"):
+        assert fragment in out
+    assert "VIOLATED" in out
+
+
+def test_module_docstring_documents_exit_codes() -> None:
+    doc = cli.__doc__ or ""
+    assert "VIOLATED" in doc
+    assert "run_valid" in doc
+
+
+# --------------------------------------------------------------------------
+# hash stamping
+# --------------------------------------------------------------------------
+
+
+def test_osm_and_osrm_options_change_the_reported_hash(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cli.main(["verify", CT_SAMPLE, "--format", "json", "--osm-extract", "a"])
+    h1 = json.loads(capsys.readouterr().out)["ruleset_sha256"]
+    cli.main(["verify", CT_SAMPLE, "--format", "json", "--osm-extract", "b"])
+    h2 = json.loads(capsys.readouterr().out)["ruleset_sha256"]
+    cli.main(
+        ["verify", CT_SAMPLE, "--format", "json", "--osm-extract", "a", "--osrm-params", "p"]
+    )
+    h3 = json.loads(capsys.readouterr().out)["ruleset_sha256"]
+    assert len({h1, h2, h3}) == 3
+
+
+def test_constraint_selection_changes_the_reported_hash(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cli.main(["verify", CT_SAMPLE, "--format", "json"])
+    full = json.loads(capsys.readouterr().out)["ruleset_sha256"]
+    cli.main(["verify", CT_SAMPLE, "--format", "json", "--constraints", "budget_total"])
+    partial = json.loads(capsys.readouterr().out)["ruleset_sha256"]
+    assert full != partial
+
+
+# --------------------------------------------------------------------------
+# console robustness
+# --------------------------------------------------------------------------
+
+
+def test_unencodable_output_is_escaped_not_fatal(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A legacy Windows code page cannot encode every POI name. Losing the
+    # exit code to a traceback would be worse than losing a few glyphs.
+    calls: list[str] = []
+    real_print = print
+
+    def picky_print(text: str = "", **kwargs: Any) -> None:
+        calls.append(text)
+        if len(calls) == 1:
+            raise UnicodeEncodeError("gbk", "鼓浪屿", 0, 1, "illegal multibyte")
+        real_print(text, **kwargs)
+
+    monkeypatch.setattr("builtins.print", picky_print)
+    cli._emit("鼓浪屿")
+    assert len(calls) == 2

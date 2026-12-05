@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tripverify"
+version = "0.1.0"
+description = "Verdict semantics for travel itinerary constraint checking"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "pydantic>=2.14",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "hypothesis>=6.100",
+    "mypy>=1.10",
+]
+
+[project.scripts]
+tripverify = "tripverify.cli:main"
+
+# All constraint entry points are declared up front so that parallel task
+# implementations never need to edit this file. A name listed here whose
+# module does not yet exist is simply skipped by the lazy registry loader.
+[project.entry-points."tripverify.constraints"]
+budget_total = "tripverify.constraints.budget:BudgetTotal"
+temporal_consistency = "tripverify.constraints.temporal:TemporalConsistency"
+transit_feasibility = "tripverify.constraints.transit:TransitFeasibility"
+logical_consistency = "tripverify.constraints.structural:LogicalConsistency"
+required_poi = "tripverify.constraints.structural:RequiredPOI"
+
+[project.entry-points."tripverify.providers"]
+null = "tripverify.providers.null:NullProvider"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["src/tripverify"]
