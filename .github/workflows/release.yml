@@ -23,9 +23,14 @@ on:
   push:
     tags: ["v*"]
 
+# Nothing is granted by default; each job asks for exactly what it needs.
+permissions: {}
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -78,4 +83,9 @@ jobs:
           name: dist
           path: dist/
 
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      # Pinned to a commit SHA, not to `release/v1`. This is the one step that
+      # holds an upload credential for the package, and `release/v1` is a
+      # mutable branch: whoever can move it can change what runs here. The
+      # trailing comment records which release the SHA is, so Dependabot can
+      # bump both together (see .github/dependabot.yml).
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
