@@ -20,7 +20,7 @@ from __future__ import annotations
 import re
 from datetime import time
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, TypeGuard
 
 from ..models import Activity, Money, Plan
 
@@ -74,8 +74,17 @@ _MODE_KEYWORDS: tuple[tuple[str, str], ...] = (
 )
 
 
+def _is_nonempty_str(value: Any) -> TypeGuard[str]:
+    """Narrowing counterpart of :func:`_is_empty`.
+
+    Carries the same rule, but as a ``TypeGuard`` so that call sites which
+    skip empty values are statically known to hold a ``str`` afterwards.
+    """
+    return isinstance(value, str) and value.strip().lower() not in _EMPTY_VALUES
+
+
 def _is_empty(value: Any) -> bool:
-    return not isinstance(value, str) or value.strip().lower() in _EMPTY_VALUES
+    return not _is_nonempty_str(value)
 
 
 def _to_decimal(raw: Any) -> Decimal | None:
@@ -257,7 +266,7 @@ def to_canonical(raw: dict[str, Any]) -> tuple[Plan, list[str]]:
                         Activity(poi_name=name, day=day_no, cost=money)
                     )
                 continue
-            if _is_empty(value):
+            if not _is_nonempty_str(value):
                 if value is not None and not isinstance(value, str):
                     lost.add(field)
                 continue
@@ -267,7 +276,7 @@ def to_canonical(raw: dict[str, Any]) -> tuple[Plan, list[str]]:
                 activities.append(Activity(poi_name=name, day=day_no, cost=money))
 
         transportation = step.get("transportation")
-        if not _is_empty(transportation):
+        if _is_nonempty_str(transportation):
             if len(activities) > day_start:
                 mode, minutes = _parse_transportation(transportation, lost)
                 first = activities[day_start]
