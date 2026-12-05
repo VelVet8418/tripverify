@@ -6,6 +6,7 @@ When a checker cannot tell whether a constraint holds, it says so. It does not
 quietly round the answer up to *pass* or down to *fail*.
 
 [![CI](https://github.com/VelVet8418/tripverify/actions/workflows/ci.yml/badge.svg)](https://github.com/VelVet8418/tripverify/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/tripverify.svg)](https://pypi.org/project/tripverify/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.12%2B-blue.svg)](pyproject.toml)
 
@@ -14,7 +15,7 @@ quietly round the answer up to *pass* or down to *fail*.
 ## 30 seconds
 
 ```bash
-pip install git+https://github.com/VelVet8418/tripverify
+pip install tripverify
 ```
 
 ```python

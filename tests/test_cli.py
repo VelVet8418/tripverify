@@ -502,3 +502,29 @@ def test_main_survives_a_stdout_that_cannot_be_reconfigured(
     monkeypatch.setattr("sys.stdout", sink)
     assert cli.main(["verify", CT_SAMPLE, "--format", "json"]) == cli.EXIT_OK
     assert "夫子庙" in sink.getvalue()
+
+
+def test_version_flag_prints_the_installed_version(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # `--version` is the first command anyone runs after installing, and it
+    # is the number they will quote when reporting a disagreement about a
+    # verdict. An unrecognised-argument error here is a broken front door.
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--version"])
+    assert exc.value.code == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert cli._package_version() in out
+    assert "tripverify" in out
+
+
+def test_version_reports_the_semantics_version_too(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The package version alone does not identify a verdict. Two releases can
+    # share verdict semantics, and a semantics change invalidates comparisons
+    # that a package version bump does not. Both numbers belong here.
+    with pytest.raises(SystemExit):
+        cli.main(["--version"])
+    assert SEMANTICS_VERSION in capsys.readouterr().out
+

@@ -69,7 +69,7 @@ from tripverify.aggregate import Aggregation, aggregate
 from tripverify.constraints.base import Constraint, default_constraints, verify_all
 from tripverify.hashing import ruleset_sha256
 from tripverify.models import Plan
-from tripverify.verdict import Report, VerdictState
+from tripverify.verdict import SEMANTICS_VERSION, Report, VerdictState
 
 __all__ = [
     "EXIT_OK",
@@ -136,6 +136,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     subcommands = parser.add_subparsers(dest="command")
+
+    # Both numbers, because neither identifies a verdict on its own: two
+    # releases can share verdict semantics, and a semantics change
+    # invalidates comparisons that a version bump does not.
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"tripverify {_package_version()} ({SEMANTICS_VERSION})",
+    )
 
     verify = subcommands.add_parser(
         "verify",
