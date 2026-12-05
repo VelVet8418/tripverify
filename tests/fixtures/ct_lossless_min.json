@@ -1,0 +1,16 @@
+{
+  "itinerary": [
+    {
+      "day": 1,
+      "activities": [
+        {
+          "position": "夫子庙",
+          "start_time": "10:00",
+          "end_time": "11:30",
+          "cost": 0,
+          "transports": []
+        }
+      ]
+    }
+  ]
+}

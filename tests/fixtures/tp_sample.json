@@ -1,0 +1,36 @@
+{
+  "idx": 1,
+  "query": "Please create a travel plan for me where I'll be departing from Washington and heading to Myrtle Beach for a 3-day trip from March 13th to March 15th, 2022. Can you help me keep this journey within a budget of $1,400?",
+  "plan": [
+    {
+      "days": 1,
+      "current_city": "from Washington to Myrtle Beach",
+      "transportation": "Flight Number: F3927581, from Washington to Myrtle Beach, Departure Time: 11:03, Arrival Time: 13:31",
+      "breakfast": "-",
+      "attraction": "SkyWheel Myrtle Beach, Myrtle Beach",
+      "lunch": "Catfish Charlie's, Myrtle Beach; Cost: 14",
+      "dinner": "d' Curry House, Myrtle Beach; Cost: 33",
+      "accommodation": "Adorable Prospect Heights 1 Bedroom, Myrtle Beach; Cost: 321 for 3 nights"
+    },
+    {
+      "days": 2,
+      "current_city": "Myrtle Beach",
+      "transportation": "Taxi; Cost: 50",
+      "breakfast": "First Eat, Myrtle Beach; Cost: 21",
+      "attraction": "Ripley's Aquarium of Myrtle Beach, Myrtle Beach;Broadway at the Beach, Myrtle Beach;",
+      "lunch": "Nagai, Myrtle Beach; Cost: 19",
+      "dinner": "Eat Street Express, Myrtle Beach; Cost: 100",
+      "accommodation": "Adorable Prospect Heights 1 Bedroom, Myrtle Beach"
+    },
+    {
+      "days": 3,
+      "current_city": "Myrtle Beach",
+      "transportation": "Taxi; Cost: 50",
+      "breakfast": "Twigly, Myrtle Beach; Cost: 55",
+      "attraction": "Family Kingdom Amusement Park, Myrtle Beach;Myrtle Beach Boardwalk and Promenade, Myrtle Beach;",
+      "lunch": "La Pino'z Pizza, Myrtle Beach; Cost: 14",
+      "dinner": "Punjabi Tadka, Myrtle Beach; Cost: 73",
+      "accommodation": "-"
+    }
+  ]
+}
