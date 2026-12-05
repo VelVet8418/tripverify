@@ -1,0 +1,81 @@
+# Publish to PyPI on a version tag, via Trusted Publishing.
+#
+# There is no API token anywhere in this repository, in its secrets, or on any
+# developer machine. GitHub mints a short-lived OIDC identity for this exact
+# workflow in this exact repository, and PyPI exchanges it for an upload
+# credential that expires in minutes. A leaked repository cannot be used to
+# publish; a leaked token cannot leak because none exists.
+#
+# One-time setup on PyPI (pypi.org -> Your projects -> Publishing, or for a
+# name that has never been published, pypi.org/manage/account/publishing/):
+#   PyPI Project Name: tripverify
+#   Owner:             VelVet8418
+#   Repository name:   tripverify
+#   Workflow name:     release.yml
+#   Environment name:  pypi
+#
+# Then release with:
+#   git tag v0.1.0 && git push origin v0.1.0
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # The tag is the single source of truth for the version. If it disagrees
+      # with pyproject.toml the release stops here, because a wheel whose
+      # recorded version does not match the tag that produced it is
+      # unreproducible by anyone who only has the tag.
+      - name: Check tag matches package version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          pkg=$(python -c "import tomllib,pathlib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text())['project']['version'])")
+          echo "tag=$tag pyproject=$pkg"
+          test "$tag" = "$pkg"
+
+      - name: Install build and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install build
+          pip install -e ".[dev]"
+
+      # Never publish a broken artifact. CI already ran on the commit, but a
+      # tag can be pushed to any commit, including one CI never saw.
+      - name: Test
+        run: python -m pytest -q
+
+      - name: Typecheck
+        run: python -m mypy
+
+      - name: Build
+        run: python -m build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write # required for Trusted Publishing; nothing else is granted
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - uses: pypa/gh-action-pypi-publish@release/v1

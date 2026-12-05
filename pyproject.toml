@@ -9,9 +9,34 @@ description = "Verdict semantics for travel itinerary constraint checking"
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "Apache-2.0" }
+authors = [{ name = "VelVet8418" }]
+keywords = [
+    "itinerary",
+    "constraint-checking",
+    "verifier",
+    "benchmark",
+    "llm-evaluation",
+    "travel-planning",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Testing",
+    "Typing :: Typed",
+]
 dependencies = [
     "pydantic>=2.14",
 ]
+
+[project.urls]
+Homepage = "https://github.com/VelVet8418/tripverify"
+Repository = "https://github.com/VelVet8418/tripverify"
+Issues = "https://github.com/VelVet8418/tripverify/issues"
 
 [project.optional-dependencies]
 dev = [
