@@ -326,10 +326,26 @@ class _FakeEP:
         return self._loader()
 
 
+@pytest.fixture(autouse=True)
+def _isolate_registry_cache() -> Any:
+    """Keep the cached entry point scan from leaking across tests.
+
+    ``registry()`` memoises its scan so that callers verifying in a loop do
+    not pay ~180 ms per call. Tests that substitute entry points therefore
+    have to invalidate it on both sides: before, so a real scan cached by an
+    earlier test is not mistaken for the patched one, and after, so the fake
+    entry points do not outlive the test.
+    """
+    base_mod.clear_registry_cache()
+    yield
+    base_mod.clear_registry_cache()
+
+
 def _patch_eps(monkeypatch: pytest.MonkeyPatch, eps: list[_FakeEP]) -> None:
     monkeypatch.setattr(
         base_mod, "entry_points", lambda group=None, **kw: list(eps)
     )
+    base_mod.clear_registry_cache()
 
 
 def test_registry_skips_entry_points_whose_module_is_missing(

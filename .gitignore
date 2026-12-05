@@ -7,3 +7,6 @@ build/
 dist/
 .venv/
 .hypothesis/
+
+# tooling state, not part of the package
+.omc/

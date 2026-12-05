@@ -190,20 +190,8 @@ def run_constraint(
 # ---------------------------------------------------------------------------
 
 
-def registry() -> dict[str, type[Constraint]]:
-    """Discover constraint classes from the entry point group.
-
-    Loading is lazy — the target modules are imported only when this function
-    is called, never at package import time — and tolerant: an entry point
-    whose module is missing or whose import raises is **skipped**, not
-    propagated. The group is declared once in ``pyproject.toml`` for all
-    constraints, including ones not yet written, so a strict loader would make
-    the package unusable mid-development; and in production a single broken
-    plugin must not deny service to the other four.
-
-    Entry points resolving to something that is not a ``Constraint`` subclass
-    are skipped for the same reason.
-    """
+def _discover() -> dict[str, type[Constraint]]:
+    """Uncached entry point scan. See :func:`registry` for the contract."""
     found: dict[str, type[Constraint]] = {}
     try:
         discovered = list(entry_points(group=ENTRY_POINT_GROUP))
@@ -225,6 +213,48 @@ def registry() -> dict[str, type[Constraint]]:
                 loaded,
             )
     return found
+
+
+_registry_cache: dict[str, type[Constraint]] | None = None
+
+
+def registry() -> dict[str, type[Constraint]]:
+    """Discover constraint classes from the entry point group.
+
+    Loading is lazy — the target modules are imported only when this function
+    is called, never at package import time — and tolerant: an entry point
+    whose module is missing or whose import raises is **skipped**, not
+    propagated. The group is declared once in ``pyproject.toml`` for all
+    constraints, including ones not yet written, so a strict loader would make
+    the package unusable mid-development; and in production a single broken
+    plugin must not deny service to the other four.
+
+    Entry points resolving to something that is not a ``Constraint`` subclass
+    are skipped for the same reason.
+
+    **The scan is cached after the first call.** Entry point discovery costs
+    roughly 80 ms, which is of the same order as a whole verification run and
+    would dominate any caller that verifies in a loop — verifier-guided
+    generation does exactly that, thousands of times. Installing a plugin into
+    a live process is the rare case, so it pays the invalidation instead: call
+    :func:`clear_registry_cache` after installing one.
+
+    The returned dict is a fresh copy, so mutating it cannot poison the cache.
+    """
+    global _registry_cache
+    if _registry_cache is None:
+        _registry_cache = _discover()
+    return dict(_registry_cache)
+
+
+def clear_registry_cache() -> None:
+    """Drop the cached entry point scan, forcing a fresh one next time.
+
+    Needed only when constraint plugins are installed or removed while the
+    process is running, and by tests that manipulate entry points.
+    """
+    global _registry_cache
+    _registry_cache = None
 
 
 def default_constraints() -> list[Constraint]:
