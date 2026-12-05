@@ -159,7 +159,7 @@ def _looks_like_refusal(text: str) -> bool:
     """
     if "{" in text:
         return False
-    normalised = text.replace("’", "'").replace("‘", "'").lower()
+    normalised = text.replace("\u2019", "'").replace("\u2018", "'").lower()
     return any(phrase in normalised for phrase in _REFUSAL_PHRASES)
 
 
@@ -182,7 +182,7 @@ def parse_response(text: str) -> tuple[Outcome, dict[str, Any] | None]:
     only): a misclassification between them moves a count between two
     separately reported columns and cannot change the headline number.
     """
-    cleaned = text.lstrip("﻿").strip()
+    cleaned = text.lstrip("\ufeff").strip()
     if not cleaned:
         return Outcome.PARSE_FAIL, None
 
