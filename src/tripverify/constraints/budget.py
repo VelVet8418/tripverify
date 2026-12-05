@@ -132,7 +132,12 @@ class BudgetTotal(Constraint):
         if limit is None or limit.amount is None:
             return self._verdict(
                 VerdictState.NOT_APPLICABLE,
-                "计划未声明可比较的预算额度，总额约束不适用。",
+                "The plan declares no comparable budget amount, so there is "
+                "no ceiling for spending to be measured against and the "
+                "total-budget constraint does not apply. A configured "
+                "fallback limit does not fill this gap: it exists to quantify "
+                "an envelope the plan stated but left unpriced, never to "
+                "impose a budget the plan never claimed to have.",
             )
 
         if not plan.activities:
@@ -140,15 +145,23 @@ class BudgetTotal(Constraint):
             # nothing can be audited. A pass here would reward omission.
             return self._verdict(
                 VerdictState.NOT_APPLICABLE,
-                "行程为空，没有任何消费可核对；按规格判 NOT_APPLICABLE，"
-                "不得因“未花钱”而判 SATISFIED（空行程白拿满分即是省略攻击）。",
+                "The itinerary is empty, so there is no spending to audit and "
+                "nothing that could exceed the budget; the constraint does "
+                "not apply. Note this is deliberately not SATISFIED: a plan "
+                "that spent nothing because it planned nothing must not earn "
+                "a perfect budget score, which would make the empty itinerary "
+                "the cheapest way past this check.",
             )
 
         limit_amount: Decimal = limit.amount
         if not limit_amount.is_finite():
             return self._verdict(
                 VerdictState.ERROR,
-                f"预算额度不是有限数值（{limit_amount}），无法比较。",
+                f"The declared budget amount is not a finite number "
+                f"({limit_amount}), so no total can meaningfully be compared "
+                f"against it. The figure is present but malformed, which is "
+                f"ERROR rather than UNDECIDABLE: the fault is in the data, "
+                f"not in a fact nobody supplied.",
                 source_values={_LIMIT_KEY: str(limit_amount)},
             )
 
@@ -187,18 +200,28 @@ class BudgetTotal(Constraint):
         if non_finite:
             return self._verdict(
                 VerdictState.ERROR,
-                "存在非有限的金额（NaN/Infinity），求和无意义："
-                + "，".join(f"{k}={v}" for k, v in sorted(non_finite.items())),
+                "One or more activity costs are not finite numbers "
+                "(NaN/Infinity), so the total is undefined and no sum can be "
+                "compared with the budget: "
+                + ", ".join(f"{k}={v}" for k, v in sorted(non_finite.items()))
+                + ". These amounts were stated, merely not as numbers, so "
+                "this is malformed data (ERROR) rather than absent data "
+                "(UNDECIDABLE).",
                 elements=known_indices,
                 source_values=source_values,
             )
         if foreign:
             return self._verdict(
                 VerdictState.ERROR,
-                f"币种不一致：预算以 {limit.currency} 计价，但 "
-                + "，".join(f"{k}={v}" for k, v in sorted(foreign.items()))
-                + "。判定内核不接入汇率，无法换算；这是数据自相矛盾而非数据缺失，"
-                "故判 ERROR 而非 UNDECIDABLE。",
+                f"Currency mismatch: the budget is denominated in "
+                f"{limit.currency}, but "
+                + ", ".join(f"{k}={v}" for k, v in sorted(foreign.items()))
+                + ". The judgement kernel performs no network access and "
+                "therefore holds no exchange rate, so the amounts cannot be "
+                "made commensurable. Nothing is absent here -- the plan "
+                "asserted two incommensurable amounts -- so this is ERROR, "
+                "not UNDECIDABLE, which the scoped convention would quietly "
+                "drop from the denominator.",
                 elements=known_indices,
                 source_values=source_values,
             )
@@ -210,11 +233,15 @@ class BudgetTotal(Constraint):
         if not complete and known_sum > limit_amount:
             return self._verdict(
                 VerdictState.VIOLATED,
-                f"已知 {len(known_indices)} 项费用合计 {known_sum} "
-                f"{limit.currency}，已超出预算 {limit_amount} "
-                f"{limit.currency}；尚有 {len(missing_indices)} 项费用缺失，"
-                "但费用非负，已知项之和即总额下界，补齐只会更高，"
-                "故凭下界即可定判 VIOLATED。",
+                f"The {len(known_indices)} priced activity(ies) already total "
+                f"{known_sum} {limit.currency}, above the budget of "
+                f"{limit_amount} {limit.currency}, while "
+                f"{len(missing_indices)} activity(ies) remain unpriced. Costs "
+                f"are non-negative, so the known subtotal is a lower bound on "
+                f"the true total: supplying the missing prices can only raise "
+                f"it, and no assignment to them brings the plan back under "
+                f"budget. The lower bound alone therefore settles the "
+                f"question, and partial evidence is enough for VIOLATED.",
                 elements=known_indices,
                 source_values=source_values,
             )
@@ -223,10 +250,15 @@ class BudgetTotal(Constraint):
         if not complete:
             return self._verdict(
                 VerdictState.UNDECIDABLE,
-                f"{len(missing_indices)} 项活动未提供费用，已知项合计 "
-                f"{known_sum} {limit.currency} 未超出预算 {limit_amount} "
-                f"{limit.currency}；缺失项金额任意，无法判定总额是否超支。"
-                "不得折叠为 SATISFIED。",
+                f"{len(missing_indices)} of {len(plan.activities)} "
+                f"activity(ies) declare no cost, and the known subtotal of "
+                f"{known_sum} {limit.currency} does not exceed the budget of "
+                f"{limit_amount} {limit.currency}. That subtotal is only a "
+                f"lower bound and the unpriced items may cost anything, so "
+                f"whether the true total stays within budget is not "
+                f"established. The mirror of the lower-bound inference is "
+                f"unsound: folding this into SATISFIED would reward omitting "
+                f"the expensive items.",
                 elements=missing_indices,
                 source_values=source_values,
             )
@@ -236,15 +268,21 @@ class BudgetTotal(Constraint):
         if known_sum > limit_amount:
             return self._verdict(
                 VerdictState.VIOLATED,
-                f"全部 {len(all_indices)} 项费用已知，合计 {known_sum} "
-                f"{limit.currency}，超出预算 {limit_amount} {limit.currency}。",
+                f"All {len(all_indices)} activity(ies) carry a cost and they "
+                f"total {known_sum} {limit.currency}, exceeding the budget of "
+                f"{limit_amount} {limit.currency}. No price is missing, so "
+                f"this is an exact comparison rather than an inference from a "
+                f"lower bound.",
                 elements=all_indices,
                 source_values=source_values,
             )
         return self._verdict(
             VerdictState.SATISFIED,
-            f"全部 {len(all_indices)} 项费用已知，合计 {known_sum} "
-            f"{limit.currency}，未超出预算 {limit_amount} {limit.currency}。",
+            f"All {len(all_indices)} activity(ies) carry a cost and they "
+            f"total {known_sum} {limit.currency}, within the budget of "
+            f"{limit_amount} {limit.currency}. Because no price is missing "
+            f"the sum is the true total rather than a lower bound, so the "
+            f"comparison decides the constraint outright.",
             elements=all_indices,
             source_values=source_values,
         )

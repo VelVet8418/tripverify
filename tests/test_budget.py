@@ -102,7 +102,7 @@ def test_partial_costs_but_lower_bound_exceeds_is_VIOLATED() -> None:
     )
     verdict = BudgetTotal().check(plan, {})
     assert verdict.state is VerdictState.VIOLATED
-    assert "下界" in verdict.evidence.rationale
+    assert "lower bound" in verdict.evidence.rationale
 
 
 def test_partial_costs_under_limit_is_UNDECIDABLE() -> None:

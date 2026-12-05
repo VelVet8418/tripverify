@@ -282,7 +282,7 @@ def test_plan_silence_is_not_a_conflict() -> None:
 def test_conflict_outranks_gap_sufficiency_in_evidence_labelling() -> None:
     plan = two_stop_plan(transport_minutes=20)
     v = TransitFeasibility().check(plan, {"routing": RoutingStub({LEG: 50})})
-    assert "冲突" in v.evidence.rationale or "conflict" in v.evidence.rationale
+    assert "conflict" in v.evidence.rationale
     assert v.evidence.provider_version == ROUTING_VERSION
 
 

@@ -21,6 +21,16 @@ five-state judgement without hiding how much was actually decidable. With
 denominator) is emitted as ``null``, never as the bare ``NaN`` token that most
 parsers outside Python reject.
 
+Console encoding
+----------------
+
+Every verdict is written in English, but a plan's POI names are not: they are
+reproduced verbatim from the itinerary and are routinely CJK. Before anything
+is printed, :func:`main` switches ``stdout`` and ``stderr`` to UTF-8 so a
+Windows console running a legacy code page shows those names instead of
+mojibake. Streams that cannot be reconfigured -- a redirect to a pipe object,
+a test capture -- are left alone, and the write itself stays guarded.
+
 Exit codes
 ----------
 
@@ -374,6 +384,10 @@ def _emit(text: str) -> None:
     running a legacy code page. Letting ``UnicodeEncodeError`` escape would
     turn a perfectly good verification into a traceback and lose the exit
     code, so unencodable characters are escaped rather than fatal.
+
+    This is the second line of defence. :func:`_use_utf8` has normally already
+    switched the stream to UTF-8, after which nothing is unencodable; the
+    escape path remains for streams that refused to be reconfigured.
     """
     try:
         print(text)
@@ -393,6 +407,73 @@ def _exit_code(report: Report, agg: Aggregation) -> int:
     if any(v.state is VerdictState.VIOLATED for v in report.verdicts):
         return EXIT_VIOLATION
     return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# console encoding
+# ---------------------------------------------------------------------------
+
+#: Encoding labels that already mean UTF-8, normalised to lower case with
+#: ``-`` and ``_`` stripped. ``cp65001`` is the Windows console's own name for
+#: it.
+_UTF8_LABELS: Final[frozenset[str]] = frozenset({"utf8", "cp65001"})
+
+
+def _use_utf8(stream: object) -> bool:
+    """Make one text stream encode UTF-8, if it is a stream that can.
+
+    A Windows console runs a legacy code page by default (``cp936``,
+    ``cp1252``, ...), and a POI name outside that page is then either mangled
+    or fatal. ``TextIOWrapper.reconfigure`` switches the encoding *in place*,
+    which matters: rebinding ``sys.stdout`` to a fresh wrapper would orphan
+    any reference a caller or test harness already holds.
+
+    Returns ``True`` when the stream is known to be UTF-8 afterwards. Four
+    situations are tolerated rather than raised, because an encoding
+    adjustment must never be the thing that fails a verification run:
+
+    * the stream has no ``reconfigure`` -- it was redirected to a ``StringIO``,
+      a capture object, or some other file-like substitute, whose encoding is
+      its owner's business and not ours;
+    * it already encodes UTF-8 -- reconfiguring would be a no-op that can
+      still reset buffering options its owner chose, so it is skipped and
+      reported as success;
+    * ``reconfigure`` rejects the call -- a detached, closed or read-only
+      stream raises ``ValueError`` or ``OSError``;
+    * the call succeeds but the object is a stand-in that does not actually
+      report UTF-8, in which case the caller learns the truth from the
+      return value.
+
+    Either way :func:`_emit` still guards the write itself, so a ``False``
+    result degrades to escaped characters rather than a traceback.
+    """
+    if _is_utf8(stream):
+        return True
+    reconfigure = getattr(stream, "reconfigure", None)
+    if not callable(reconfigure):
+        return False
+    try:
+        reconfigure(encoding="utf-8", errors="backslashreplace")
+    except (AttributeError, OSError, TypeError, ValueError):
+        return False
+    return _is_utf8(stream)
+
+
+def _is_utf8(stream: object) -> bool:
+    encoding = getattr(stream, "encoding", None)
+    if not isinstance(encoding, str):
+        return False
+    return encoding.lower().replace("-", "").replace("_", "") in _UTF8_LABELS
+
+
+def _use_utf8_for_console() -> None:
+    """Apply :func:`_use_utf8` to both standard streams.
+
+    ``stderr`` is included because usage errors name the plan file, whose path
+    may itself be non-ASCII.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        _use_utf8(stream)
 
 
 # ---------------------------------------------------------------------------
@@ -425,6 +506,7 @@ def _run_verify(args: argparse.Namespace) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point. Returns the process exit code; see the module docstring."""
+    _use_utf8_for_console()
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command is None:

@@ -187,8 +187,12 @@ class TransitFeasibility(Constraint):
                 VerdictState.NOT_APPLICABLE,
                 elements=list(range(len(activities))),
                 rationale=(
-                    f"行程仅有 {len(activities)} 个活动，不存在「两活动之间」的"
-                    f"交通段，交通可行性不适用。"
+                    f"The itinerary holds {len(activities)} activity(ies), so "
+                    f"there is no pair of consecutive stops and therefore no "
+                    f"transit leg to assess; transit feasibility does not "
+                    f"apply. This is NOT_APPLICABLE rather than SATISFIED: "
+                    f"a plan with nothing to travel between has demonstrated "
+                    f"nothing about its own executability."
                 ),
             )
 
@@ -198,8 +202,13 @@ class TransitFeasibility(Constraint):
                 VerdictState.UNDECIDABLE,
                 elements=list(range(len(activities))),
                 rationale=(
-                    f"未配置名为 {ROUTING_PROVIDER!r} 的 provider，无任何行程"
-                    f"时间数据可用，交通可行性不可判定（数据缺失，非运行错误）。"
+                    f"No provider named {ROUTING_PROVIDER!r} is configured, so "
+                    f"no travel time is available for any leg and feasibility "
+                    f"can neither be confirmed nor refuted. The checker "
+                    f"estimates nothing of its own: distances, speeds and "
+                    f"modes are never guessed. An absent data source is "
+                    f"missing information, not a malfunction, so this is "
+                    f"UNDECIDABLE and not ERROR."
                 ),
             )
 
@@ -222,7 +231,10 @@ class TransitFeasibility(Constraint):
                 second=index + 1,
                 label=label,
                 state=VerdictState.UNDECIDABLE,
-                reason=f"{label}：provider 返回 NoData，所需时间未知",
+                reason=(
+                    f"{label}: the routing provider returned NoData, so the "
+                    f"travel time for this leg is unknown"
+                ),
             )
         if not isinstance(answer, ProviderValue):
             # Contract breach by the provider: a broken run, not missing data.
@@ -246,8 +258,10 @@ class TransitFeasibility(Constraint):
                 label=label,
                 state=VerdictState.VIOLATED,
                 reason=(
-                    f"{label}：plan 自述 {claimed} 分钟与 provider 给出的 "
-                    f"{required_text} 分钟冲突，两个取值并列记录，不采信任一方"
+                    f"{label}: the plan asserts {claimed} min while the "
+                    f"routing provider gives {required_text} min; the two "
+                    f"sources conflict and both are recorded side by side, "
+                    f"neither adopted"
                 ),
                 plan_claim=str(claimed),
                 provider_claim=required_text,
@@ -256,13 +270,21 @@ class TransitFeasibility(Constraint):
         departure = _departure_offset(a)
         arrival = _arrival_offset(b)
         if departure is None or arrival is None:
-            missing = "上一活动结束时间" if departure is None else "下一活动开始时间"
+            missing = (
+                "the preceding activity has no end time"
+                if departure is None
+                else "the following activity has no start time"
+            )
             return _LegResult(
                 first=index,
                 second=index + 1,
                 label=label,
                 state=VerdictState.UNDECIDABLE,
-                reason=f"{label}：{missing}缺失，无法计算空档",
+                reason=(
+                    f"{label}: {missing}, so the idle time between the two "
+                    f"stops cannot be computed and the required "
+                    f"{required_text} min can be compared against nothing"
+                ),
                 plan_claim=None if claimed is None else str(claimed),
                 provider_claim=required_text,
             )
@@ -275,8 +297,15 @@ class TransitFeasibility(Constraint):
             label=label,
             state=VerdictState.SATISFIED if feasible else VerdictState.VIOLATED,
             reason=(
-                f"{label}：空档 {gap} 分钟{'≥' if feasible else '<'}所需 "
-                f"{required_text} 分钟"
+                f"{label}: the itinerary leaves {gap} min between the two "
+                f"stops, which "
+                + (
+                    f"covers the {required_text} min the leg requires "
+                    f"(an exactly equal gap counts as feasible)"
+                    if feasible
+                    else f"falls short of the {required_text} min the leg "
+                    f"requires"
+                )
             ),
             plan_claim=None if claimed is None else str(claimed),
             provider_claim=required_text,
@@ -296,20 +325,31 @@ class TransitFeasibility(Constraint):
         if violated:
             state = VerdictState.VIOLATED
             reported = violated
-            headline = f"{len(violated)}/{len(legs)} 个交通段不可行"
+            headline = (
+                f"{len(violated)} of {len(legs)} transit leg(s) are not "
+                f"executable as scheduled; a demonstrated violation stands "
+                f"whatever remains unknown elsewhere"
+            )
         elif undecidable:
             # Not SATISFIED: some legs were answerable, but an unanswered leg
             # leaves the plan unproven. Partial evidence is not a pass.
             state = VerdictState.UNDECIDABLE
             reported = undecidable
             headline = (
-                f"{len(legs) - len(undecidable)}/{len(legs)} 个交通段可行，"
-                f"其余 {len(undecidable)} 段缺少行程时间数据，整体不可判定"
+                f"{len(legs) - len(undecidable)} of {len(legs)} transit "
+                f"leg(s) are feasible, but the remaining {len(undecidable)} "
+                f"lack the travel-time facts needed to judge them, so the "
+                f"itinerary as a whole is undecided; the answerable half is "
+                f"not a pass"
             )
         else:
             state = VerdictState.SATISFIED
             reported = list(legs)
-            headline = f"全部 {len(legs)} 个交通段的空档均足够"
+            headline = (
+                f"All {len(legs)} transit leg(s) leave enough time between "
+                f"consecutive stops, and every leg's travel time came from "
+                f"the routing provider rather than being estimated"
+            )
 
         source_values: dict[str, str] = {}
         for key, entries in (
@@ -322,7 +362,7 @@ class TransitFeasibility(Constraint):
                 source_values[key] = joined
 
         elements = sorted({idx for leg in reported for idx in (leg.first, leg.second)})
-        rationale = "；".join([headline, *(leg.reason for leg in reported)])
+        rationale = ". ".join([headline, *(leg.reason for leg in reported)]) + "."
         return self._verdict(
             state,
             elements=elements,

@@ -15,6 +15,7 @@ tests rather than left to convention:
 
 from __future__ import annotations
 
+import io
 import json
 import re
 from collections.abc import Mapping
@@ -404,3 +405,100 @@ def test_unencodable_output_is_escaped_not_fatal(
     monkeypatch.setattr("builtins.print", picky_print)
     cli._emit("鼓浪屿")
     assert len(calls) == 2
+
+
+# --------------------------------------------------------------------------
+# console encoding
+#
+# Verdict text is English, but POI names are copied verbatim from the plan and
+# are routinely CJK. A Windows console starts on a legacy code page, so the
+# CLI must put the stream into UTF-8 before writing anything -- and must do so
+# without breaking when the "console" is a pipe, a StringIO or a test capture.
+# --------------------------------------------------------------------------
+
+
+def legacy_console() -> io.TextIOWrapper:
+    """A stdout standing in for a Windows console on code page 936."""
+    return io.TextIOWrapper(io.BytesIO(), encoding="gbk", newline="")
+
+
+def test_use_utf8_switches_a_legacy_code_page_stream() -> None:
+    stream = legacy_console()
+    assert stream.encoding.lower() == "gbk"
+    assert cli._use_utf8(stream) is True
+    assert stream.encoding.lower().replace("-", "") == "utf8"
+
+
+def test_use_utf8_leaves_an_already_utf8_stream_untouched() -> None:
+    # Reconfiguring a stream that is already UTF-8 is a no-op that can still
+    # reset buffering options its owner chose, so it must be skipped.
+    called: list[object] = []
+
+    class AlreadyUtf8:
+        encoding = "UTF-8"
+
+        def reconfigure(self, **kwargs: Any) -> None:
+            called.append(kwargs)
+
+    assert cli._use_utf8(AlreadyUtf8()) is True
+    assert called == []
+
+
+def test_use_utf8_tolerates_a_stream_without_reconfigure() -> None:
+    # io.StringIO has no reconfigure(); a redirect must not be a crash.
+    assert cli._use_utf8(io.StringIO()) is False
+
+
+def test_use_utf8_tolerates_reconfigure_raising() -> None:
+    class Detached:
+        encoding = "cp936"
+
+        def reconfigure(self, **kwargs: Any) -> None:
+            raise ValueError("underlying buffer has been detached")
+
+    assert cli._use_utf8(Detached()) is False
+
+
+def test_use_utf8_reports_false_when_reconfigure_does_not_take() -> None:
+    class Pretender:
+        encoding = "cp936"
+
+        def reconfigure(self, **kwargs: Any) -> None:
+            return None  # accepts the call, changes nothing
+
+    assert cli._use_utf8(Pretender()) is False
+
+
+def test_main_writes_utf8_to_a_legacy_console(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # End to end: a cp936 stdout must still carry the plan's CJK POI names,
+    # decodable as UTF-8 rather than mangled or fatal.
+    stream = legacy_console()
+    monkeypatch.setattr("sys.stdout", stream)
+    code = cli.main(["verify", CT_SAMPLE, "--format", "json"])
+    stream.flush()
+    raw: bytes = stream.buffer.getvalue()  # type: ignore[attr-defined]
+    assert code == cli.EXIT_OK
+    text = raw.decode("utf-8")  # would raise if the stream stayed on cp936
+    assert "夫子庙" in text
+
+
+def test_main_stderr_is_also_switched(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Usage errors quote the plan path, which may itself be non-ASCII.
+    err = legacy_console()
+    monkeypatch.setattr("sys.stderr", err)
+    assert cli.main(["verify", "缺失的计划.json"]) == cli.EXIT_USAGE
+    err.flush()
+    raw: bytes = err.buffer.getvalue()  # type: ignore[attr-defined]
+    assert "缺失的计划.json" in raw.decode("utf-8")
+
+
+def test_main_survives_a_stdout_that_cannot_be_reconfigured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A StringIO has no reconfigure(); the run must still complete normally.
+    sink = io.StringIO()
+    monkeypatch.setattr("sys.stdout", sink)
+    assert cli.main(["verify", CT_SAMPLE, "--format", "json"]) == cli.EXIT_OK
+    assert "夫子庙" in sink.getvalue()
