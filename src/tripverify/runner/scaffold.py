@@ -159,16 +159,41 @@ def prompt_sha256(rendered: str) -> str:
     return hashlib.sha256(rendered.encode("utf-8")).hexdigest()
 
 
-def cache_key(model_id: str, prompt_hash: str, k_index: int) -> str:
+def cache_key(task: Task, model_id: str, k_index: int) -> str:
     """Return the idempotency key of one generation.
 
-    sha256 over ``SCAFFOLD_VERSION``, ``model_id``, ``prompt_hash`` and
-    ``k_index``, newline-joined. Raises :class:`ValueError` if ``model_id`` or
-    ``prompt_hash`` contains the separator, since that would make two distinct
-    tuples encode identically.
+    sha256 over ``SCAFFOLD_VERSION``, ``task.task_id``, ``model_id``, the
+    rendered prompt's hash and ``k_index``, newline-joined. Raises
+    :class:`ValueError` if any component contains the separator, since that
+    would make two distinct tuples encode identically.
+
+    **Both the task id and the prompt hash are components, and each catches a
+    failure the other misses.**
+
+    Without the prompt hash, editing a task's candidate list would leave the
+    key unchanged, and a stale generation answering a question no longer
+    asked would be reused -- two experiments mixed in one results file.
+
+    Without the task id, two sampled items whose query and candidate list
+    happen to read identically would collapse into one generation. The second
+    would never get a record while the denominator still counted it: a
+    silently shrunk sample, which is the same class of error as treating a
+    gateway failure as a completed generation. Identical items are rare and
+    cost one extra call; a missing item is undetectable in the results table.
+
+    ``render_prompt`` still excludes the task id deliberately -- provenance
+    must not reach the model. It belongs in the key, not in the prompt.
     """
-    for name, value in (("model_id", model_id), ("prompt_hash", prompt_hash)):
+    prompt_hash = prompt_sha256(render_prompt(task))
+    components = (
+        ("task_id", task.task_id),
+        ("model_id", model_id),
+        ("prompt_hash", prompt_hash),
+    )
+    for name, value in components:
         if "\n" in value:
             raise ValueError(f"{name} must not contain a newline")
-    joined = "\n".join((SCAFFOLD_VERSION, model_id, prompt_hash, str(k_index)))
+    joined = "\n".join(
+        (SCAFFOLD_VERSION, task.task_id, model_id, prompt_hash, str(k_index))
+    )
     return hashlib.sha256(joined.encode("utf-8")).hexdigest()

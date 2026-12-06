@@ -97,45 +97,82 @@ def test_prompt_sha256_is_hex_digest_and_content_sensitive() -> None:
 
 
 def test_cache_key_is_deterministic_hex() -> None:
-    h = prompt_sha256("x")
-    k = cache_key("m", h, 0)
-    assert k == cache_key("m", h, 0)
+    t = _task()
+    k = cache_key(t, "m", 0)
+    assert k == cache_key(t, "m", 0)
     assert len(k) == 64 and int(k, 16) >= 0
 
 
 def test_cache_key_changes_with_k_index() -> None:
-    h = prompt_sha256("x")
-    assert cache_key("m", h, 0) != cache_key("m", h, 1)
+    t = _task()
+    assert cache_key(t, "m", 0) != cache_key(t, "m", 1)
 
 
 def test_cache_key_changes_with_model() -> None:
-    h = prompt_sha256("x")
-    assert cache_key("a", h, 0) != cache_key("b", h, 0)
+    t = _task()
+    assert cache_key(t, "a", 0) != cache_key(t, "b", 0)
 
 
 # Review Focus 5
 def test_cache_key_changes_when_prompt_changes() -> None:
-    a = cache_key("m", prompt_sha256(render_prompt(_task(candidates="A"))), 0)
-    b = cache_key("m", prompt_sha256(render_prompt(_task(candidates="A, B"))), 0)
+    a = cache_key(_task(candidates="A"), "m", 0)
+    b = cache_key(_task(candidates="A, B"), "m", 0)
     assert a != b, "editing a task must invalidate its cached generation"
 
 
 def test_cache_key_is_not_substring_concatenable() -> None:
-    # ("ab", h) and ("a", "b" + h) must not collide: components are joined
-    # with a separator that cannot appear in a sha256 hex digest or model id.
-    h = "c" * 64
-    assert cache_key("ab", h, 0) != cache_key("a", "b" + h, 0)
-    assert cache_key("ab", "c" * 64, 0) != cache_key("a", "bc" + "c" * 62, 0)
+    # Component boundaries must be unambiguous: moving characters from one
+    # component to its neighbour must not collide. Joined with a separator
+    # that cannot appear in a sha256 hex digest, a task id or a model id.
+    t_ab = _task(task_id="ab")
+    t_a = _task(task_id="a")
+    assert cache_key(t_ab, "c", 0) != cache_key(t_a, "bc", 0)
+    assert cache_key(_task(task_id="a"), "bc", 0) != cache_key(
+        _task(task_id="ab"), "c", 0
+    )
 
 
-def test_cache_key_k_index_cannot_bleed_into_prompt_hash() -> None:
-    h = "c" * 64
-    assert cache_key("m", h, 12) != cache_key("m", h + "1", 2)
+def test_cache_key_k_index_cannot_bleed_into_model_id() -> None:
+    # k_index is the final component; digits must not be able to migrate
+    # between it and the model id that precedes it.
+    t = _task()
+    assert cache_key(t, "m", 12) != cache_key(t, "m1", 2)
 
 
 def test_cache_key_rejects_separator_in_components() -> None:
     # Were the separator allowed inside a component, injectivity would break.
+    # (The prompt hash is a hex digest computed internally, so only the task
+    # id and the model id can carry caller-supplied text.)
     with pytest.raises(ValueError):
-        cache_key("a\nb", "c" * 64, 0)
+        cache_key(_task(), "a\nb", 0)
     with pytest.raises(ValueError):
-        cache_key("m", "c\nd", 0)
+        cache_key(_task(task_id="c\nd"), "m", 0)
+
+
+def test_cache_key_distinguishes_tasks_with_identical_prompts() -> None:
+    """Two tasks whose rendered text is identical must not share a key.
+
+    A benchmark's sampled items can collide verbatim -- the same query with
+    the same candidate list, differing only in provenance. Keyed on prompt
+    content alone, the second item would be read as already generated and
+    would never get a record of its own, while the denominator still counted
+    it. That is a silently shrunk sample, the same failure mode the outcome
+    taxonomy exists to prevent.
+    """
+    a = Task(task_id="a", query="Q", candidates="C", source_benchmark="b")
+    b = Task(task_id="b", query="Q", candidates="C", source_benchmark="b")
+    assert render_prompt(a) == render_prompt(b), "precondition of this test"
+    assert cache_key(a, "m", 0) != cache_key(b, "m", 0)
+
+
+def test_cache_key_still_changes_when_the_prompt_changes() -> None:
+    # D33 must survive the fix: editing a task's candidates has to invalidate
+    # its cached generation even though the task id is unchanged.
+    before = Task(task_id="a", query="Q", candidates="C", source_benchmark="b")
+    after = Task(task_id="a", query="Q", candidates="C, D", source_benchmark="b")
+    assert cache_key(before, "m", 0) != cache_key(after, "m", 0)
+
+
+def test_cache_key_is_stable_for_the_same_task() -> None:
+    t = Task(task_id="a", query="Q", candidates="C", source_benchmark="b")
+    assert cache_key(t, "m", 0) == cache_key(t, "m", 0)

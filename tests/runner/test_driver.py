@@ -24,8 +24,6 @@ from tripverify.runner.scaffold import (
     SYSTEM_PROMPT,
     Task,
     cache_key,
-    prompt_sha256,
-    render_prompt,
 )
 
 MODEL = "m"
@@ -50,7 +48,7 @@ def _tasks(spec: int | Sequence[str]) -> list[Task]:
 
 
 def _key(task_id: str, model: str = MODEL, k: int = 0) -> str:
-    return cache_key(model, prompt_sha256(render_prompt(_task(task_id))), k)
+    return cache_key(_task(task_id), model, k)
 
 
 def _ledger(tmp_path: Path) -> Ledger:

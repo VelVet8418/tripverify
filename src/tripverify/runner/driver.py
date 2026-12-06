@@ -158,8 +158,10 @@ def _build_items(
 ) -> list[_Item]:
     """Expand ``tasks x models x k``; one item per distinct cache key.
 
-    Two tasks that render to the same prompt are the same generation by the
-    ledger's own definition of identity, so they collapse to one item.
+    The key includes ``task_id``, so two distinct tasks whose prompts read
+    identically still get one item each: collapsing them would silently
+    shrink the sample while the denominator still counted both. Only a
+    repeated entry for the *same* task (same id and same prompt) collapses.
     """
     items: list[_Item] = []
     seen: set[str] = set()
@@ -168,7 +170,7 @@ def _build_items(
         digest = prompt_sha256(prompt)
         for model_id in model_ids:
             for k_index in range(k):
-                key = cache_key(model_id, digest, k_index)
+                key = cache_key(task, model_id, k_index)
                 if key in seen:
                     continue
                 seen.add(key)
