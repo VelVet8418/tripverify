@@ -52,6 +52,7 @@ Code   Meaning
        checkers crashed cannot be assumed to have found every violation, so
        "do not trust this result" is the more important signal than "a
        violation was found".
+``3``  ``repair`` only: the plan it returned does not verify. See below.
 ``64`` Usage error: bad arguments, missing or unreadable plan file, a plan
        the chosen adapter cannot parse, or an unknown constraint name.
        (``64`` is ``EX_USAGE``; argparse's own default of ``2`` is remapped
@@ -71,11 +72,18 @@ or the ``runner`` extra not installed).
 that is proven minimal, or a plan that needed none; ``1`` no edit set can fix
 the plan, and a conflict core is printed instead of a repair; ``2`` the run
 itself proves nothing -- the solver stopped at its time limit, so the repair is
-not proven minimal, or nothing was decided at all; ``64`` bad usage, including
-the ``repair`` extra not being installed; and ``70`` (``EX_SOFTWARE``) an
-internal error in the repair model, which is never the user's input and so
-never one of the numbers above. Like ``run``, ``repair`` imports its solver
-lazily, inside its handler.
+not proven minimal, or nothing was decided at all; ``3`` the repaired plan was
+re-verified and a constraint the solver *models* is still ``VIOLATED``, which
+means the CP-SAT statement of that rule and the checker's statement disagree;
+``64`` bad usage, including the ``repair`` extra not being installed; and ``70``
+(``EX_SOFTWARE``) an internal error in the repair model, which is never the
+user's input and so never one of the numbers above.
+
+``3`` and ``70`` are both our defect rather than the user's, and they are still
+two numbers: ``70`` prints nothing and has no result to show, while a
+divergence prints the complete report -- the edits, the exclusions and every
+re-verification verdict -- because that is what a bug report needs. Like
+``run``, ``repair`` imports its solver lazily, inside its handler.
 """
 
 from __future__ import annotations
@@ -100,7 +108,7 @@ from tripverify.aggregate import Aggregation, aggregate
 from tripverify.constraints.base import Constraint, default_constraints, verify_all
 from tripverify.hashing import ruleset_sha256
 from tripverify.models import Plan
-from tripverify.verdict import SEMANTICS_VERSION, Report, VerdictState
+from tripverify.verdict import SEMANTICS_VERSION, Report, Verdict, VerdictState
 
 if TYPE_CHECKING:
     # Typing only. Importing these at runtime would pull ``httpx`` (runner) or
@@ -118,6 +126,7 @@ if TYPE_CHECKING:
     from tripverify.runner.summary import RunSummary
 
 __all__ = [
+    "EXIT_DIVERGENCE",
     "EXIT_INTERNAL",
     "EXIT_OK",
     "EXIT_RUN_INVALID",
@@ -133,6 +142,19 @@ EXIT_OK: Final[int] = 0
 EXIT_VIOLATION: Final[int] = 1
 #: ``run_valid`` is False (ERROR rate above 1%); outranks :data:`EXIT_VIOLATION`.
 EXIT_RUN_INVALID: Final[int] = 2
+#: ``repair`` only: the plan it repaired does not verify. A constraint the
+#: solver models is still ``VIOLATED`` on the plan that came back, so the
+#: CP-SAT statement of that rule and the checker's statement disagree.
+#:
+#: Its own number rather than one of the others, because every other one would
+#: lie about whose defect it is: ``1`` is a finding about the user's plan,
+#: ``2`` says the run established nothing (this run established something very
+#: definite), ``64`` is bad usage, and ``70`` is this CLI's "we crashed and
+#: printed nothing" -- whereas a divergence prints the whole report, which the
+#: user needs in order to report it. It outranks ``0``, ``1`` and ``2``: a
+#: repair that is not proven minimal *and* does not verify is first of all a
+#: repair that does not verify.
+EXIT_DIVERGENCE: Final[int] = 3
 #: Usage error (``EX_USAGE``), kept distinct from :data:`EXIT_RUN_INVALID`.
 EXIT_USAGE: Final[int] = 64
 #: A defect in tripverify itself (``EX_SOFTWARE``). Kept apart from every other
@@ -1105,6 +1127,26 @@ def _run_run(args: argparse.Namespace) -> int:
 
 _REPAIR_EXTRA_HINT: Final[str] = 'pip install "tripverify[repair]"'
 
+#: The constraints :mod:`tripverify.repair.model` restates as CP-SAT
+#: expressions, and therefore the only ones a repair makes any claim about.
+#:
+#: Copied from that module's docstring ("What the kernel checks, as encoded
+#: here") rather than derived from :func:`default_constraints`, which is the
+#: whole point: the registry grows, the model does not grow with it, and a
+#: newly registered constraint must not silently become something the solver
+#: is held to. ``logical_consistency``, ``required_poi``,
+#: ``transit_feasibility``, ``opening_hours`` and ``budget_conformance`` are
+#: all outside it -- the last two because the model reads ``plan.budget`` and
+#: has no provider, so neither could be encoded even in principle here.
+#:
+#: Pinned equal to ``MODELLED_CONSTRAINTS`` in ``tests/repair/test_roundtrip.py``
+#: by a test there and back: the round trip that file asserts over generated
+#: plans and the one this command runs over the user's must be the same round
+#: trip, or the command would be weaker than the suite it replaces.
+_MODELLED_CONSTRAINTS: Final[frozenset[str]] = frozenset(
+    {"temporal_consistency", "budget_total"}
+)
+
 
 @dataclass(frozen=True)
 class _CoreView:
@@ -1144,6 +1186,13 @@ class _RepairReport:
     exclusions: list[Exclusion]
     result: RepairResult | None
     conflict: _CoreView | None
+    #: The kernel's verdicts on :attr:`RepairResult.repaired_plan`, or ``None``
+    #: when no plan came back and so there was nothing to re-verify. An empty
+    #: list would say "re-verified against nothing", which is a different fact.
+    verdicts: list[Verdict] | None
+    #: Constraint ids in :data:`_MODELLED_CONSTRAINTS` that came back
+    #: ``VIOLATED`` anyway. Non-empty means solver and checker disagree.
+    divergent: list[str]
     #: Why a conflict core is absent when one was expected, in a sentence.
     note: str | None
     code: int
@@ -1289,6 +1338,40 @@ def _view_of(plan: Plan, weights: EditWeights, result: RepairResult) -> _CoreVie
     return _core_view(conflict, rm, plan)
 
 
+def _reverify(plan: Plan) -> tuple[list[Verdict], list[str]]:
+    """Run the kernel over a repaired plan: ``(every verdict, the divergent ids)``.
+
+    The point of running it at all is that ``repair.model`` is a *second*
+    statement of ``temporal_consistency`` and ``budget_total``, written in
+    CP-SAT and deliberately never reading a verdict. Two independent statements
+    of one rule can disagree, and until this call existed a disagreement only
+    surfaced when a property test happened to draw the plan that exposed it --
+    never on the plan a user actually brought. The checker is the
+    specification, so its answer is the one that decides.
+
+    Every registered constraint is run, because a user handed a repaired plan
+    deserves to see what the kernel makes of all of it. Only
+    :data:`_MODELLED_CONSTRAINTS` can be *divergent*, though: ``VIOLATED`` on a
+    rule the solver never encoded says the plan still has that problem, which
+    the repair never promised to fix, not that tripverify contradicts itself.
+
+    ``UNDECIDABLE`` is never divergent. ``opening_hours`` has no ``poi``
+    provider here and ``transit_feasibility`` no router, so both are
+    ``UNDECIDABLE`` for every visit; failing on that would make the strict
+    convention this CLI's implicit default, which is the summarisation the
+    library exists to object to. ``NOT_APPLICABLE`` -- ``budget_conformance``
+    with no limit configured -- is not a problem either.
+    """
+    verdicts = verify_all(plan, providers={}, constraints=default_constraints())
+    divergent = [
+        v.constraint_id
+        for v in verdicts
+        if v.state is VerdictState.VIOLATED
+        and v.constraint_id in _MODELLED_CONSTRAINTS
+    ]
+    return verdicts, divergent
+
+
 def _assemble_repair(args: argparse.Namespace) -> _RepairReport:
     from tripverify.repair import solve
 
@@ -1326,22 +1409,40 @@ def _assemble_repair(args: argparse.Namespace) -> _RepairReport:
             exclusions=exclusions,
             result=None,
             conflict=found,
+            # Nothing was repaired, so there is nothing to re-verify. ``None``
+            # rather than ``[]``: "no plan came back" is not "verified against
+            # no constraints".
+            verdicts=None,
+            divergent=[],
             note=reason,
             code=code,
         )
 
     result = solve.repair(plan, weights, max_seconds=seconds, seed=seed)
     if result.feasible:
+        if result.repaired_plan is None:  # pragma: no cover - model-validated
+            raise _InternalError(
+                "a feasible repair came back without a repaired_plan"
+            )
+        verdicts, divergent = _reverify(result.repaired_plan)
         # Exit 2 when the cost was not proven optimal: the repair works, but
         # "the smallest" was not shown and must not read as a clean success.
+        # A divergence outranks both: a repair that does not verify is not a
+        # repair, whether or not it was the cheapest one.
+        if divergent:
+            code = EXIT_DIVERGENCE
+        else:
+            code = EXIT_OK if result.proven_minimal else EXIT_RUN_INVALID
         return _RepairReport(
             **common,
             state="REPAIRED" if result.edits else "CLEAN",
             exclusions=result.exclusions,
             result=result,
             conflict=None,
+            verdicts=verdicts,
+            divergent=divergent,
             note=None,
-            code=EXIT_OK if result.proven_minimal else EXIT_RUN_INVALID,
+            code=code,
         )
     if result.status != "INFEASIBLE":
         # Out of time with nothing found: neither a repair nor a proof.
@@ -1351,6 +1452,8 @@ def _assemble_repair(args: argparse.Namespace) -> _RepairReport:
             exclusions=result.exclusions,
             result=result,
             conflict=None,
+            verdicts=None,
+            divergent=[],
             note=None,
             code=EXIT_RUN_INVALID,
         )
@@ -1371,6 +1474,8 @@ def _assemble_repair(args: argparse.Namespace) -> _RepairReport:
         exclusions=result.exclusions,
         result=result,
         conflict=view,
+        verdicts=None,
+        divergent=[],
         note=note,
         code=EXIT_VIOLATION,
     )
@@ -1384,6 +1489,24 @@ def _conflict_payload(view: _CoreView | None) -> dict[str, Any] | None:
         "stops": view.stops,
         "requirements": view.requirements,
         "labels": view.labels,
+    }
+
+
+def _reverification_payload(r: _RepairReport) -> dict[str, Any] | None:
+    """The round trip as JSON, or ``None`` when no plan came back to re-verify.
+
+    ``verdicts`` is a mapping and not a list of full :class:`Verdict`
+    documents: ``repair`` answers "does the plan I return verify", and a caller
+    who wants the evidence runs ``tripverify verify`` on the repaired plan,
+    which is the command that reports it. ``modelled`` is included so the
+    ``divergent`` list can be read without consulting the source.
+    """
+    if r.verdicts is None:
+        return None
+    return {
+        "verdicts": {v.constraint_id: v.state.value for v in r.verdicts},
+        "modelled": sorted(_MODELLED_CONSTRAINTS),
+        "divergent": r.divergent,
     }
 
 
@@ -1404,6 +1527,7 @@ def _repair_payload(r: _RepairReport) -> dict[str, Any]:
         "exclusions": [e.model_dump(mode="json") for e in r.exclusions],
         "result": r.result.model_dump(mode="json") if r.result is not None else None,
         "conflict": _conflict_payload(r.conflict),
+        "reverification": _reverification_payload(r),
         "exit_code": r.code,
     }
 
@@ -1524,6 +1648,58 @@ def _headline(r: _RepairReport) -> list[str]:
     ]
 
 
+def _divergence_lines(r: _RepairReport) -> list[str]:
+    """The block that stops the reader, printed above everything else.
+
+    Louder than the exclusion block on purpose. An exclusion says "this was
+    not examined"; a divergence says "what you are about to read is wrong, and
+    we are the ones who are wrong". The edits are still shown below it,
+    because a bug report needs them.
+    """
+    if not r.divergent:
+        return []
+    names = ", ".join(r.divergent)
+    return [
+        "#" * 72,
+        "DIVERGENCE -- the repaired plan does not verify.",
+        f"  Still VIOLATED after the edits: {names}",
+        "  The solver restates that rule in CP-SAT and never reads a verdict, "
+        "so there are",
+        "  two independent statements of it -- and they disagree. This is a "
+        "defect in",
+        "  tripverify, not in your plan. Do not apply the edits below; please "
+        "report this",
+        "  with the plan and everything printed here.",
+        "#" * 72,
+    ]
+
+
+def _reverification_lines(r: _RepairReport) -> list[str]:
+    """What the kernel says about the plan the command is handing back."""
+    if r.verdicts is None:
+        return []
+    lines = ["re-verification (the kernel, run again on the repaired plan):"]
+    if not r.verdicts:
+        lines.append("  (none -- no constraints are registered)")
+    for v in r.verdicts:
+        scope = (
+            "modelled by the solver"
+            if v.constraint_id in _MODELLED_CONSTRAINTS
+            else "not modelled -- the repair made no claim about it"
+        )
+        lines.append(f"  [{v.state}]".ljust(20) + f"{v.constraint_id:<24} {scope}")
+    lines.append(
+        "  UNDECIDABLE here means a checker had no provider to ask -- this "
+        "command reaches no"
+    )
+    lines.append(
+        "  network either -- and NOT_APPLICABLE that the rule does not bear on "
+        "this plan."
+    )
+    lines.append("  Neither is a failure; both are reported rather than dropped.")
+    return lines
+
+
 def _render_repair_text(r: _RepairReport) -> str:
     lines = [f"plan: {r.plan_id}", f"adapter: {r.adapter}"]
     if r.lost:
@@ -1539,6 +1715,11 @@ def _render_repair_text(r: _RepairReport) -> str:
             "may exist. Raise --max-seconds to search further."
         )
     lines.append("")
+    # Above the exclusions, which are themselves above the edits: a repair
+    # that does not verify is the one thing more urgent than what was left out.
+    if r.divergent:
+        lines.extend(_divergence_lines(r))
+        lines.append("")
     # Before the edits and the core, so it cannot be scrolled past.
     lines.extend(_exclusion_lines(r.exclusions))
     lines.append("")
@@ -1553,6 +1734,9 @@ def _render_repair_text(r: _RepairReport) -> str:
                 f"{before} -> {after}   cost {e.cost}"
             )
         lines.append(f"total cost: {result.total_cost}")
+        lines.append("")
+    if r.verdicts is not None:
+        lines.extend(_reverification_lines(r))
         lines.append("")
     if r.conflict is not None:
         lines.extend(_core_lines(r.conflict))
@@ -1587,11 +1771,18 @@ def _run_repair(args: argparse.Namespace) -> int:
     Exit ``0`` repaired and proven minimal, or already clean. ``1`` infeasible:
     the conflict core replaces the repair. ``2`` the run proves nothing -- the
     repair is not proven minimal, or neither a repair nor infeasibility was
-    established in time. ``64`` usage. ``70`` internal error.
+    established in time. ``3`` the repair does not verify. ``64`` usage. ``70``
+    internal error.
 
     A core that is not proven minimal still exits ``1``: the conflict is
     proven, only its explanation is loose, and ``2`` would hide the finding.
     The looseness is printed beside the core and carried in the JSON.
+
+    Every plan handed back is re-verified first (see :func:`_reverify`), so the
+    command's own claim is checked rather than asserted -- which is the whole
+    argument of this library applied to its own output. ``3`` means that check
+    failed on a constraint the solver models, i.e. the CP-SAT and kernel
+    statements of one rule disagree; it outranks ``0``, ``1`` and ``2``.
 
     ``EmptyCoreError`` means the repair model enforces a requirement outside
     its assumption literals. That is our defect, so it is reported as one

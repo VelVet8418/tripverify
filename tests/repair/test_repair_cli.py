@@ -11,7 +11,11 @@ and the CLI's whole contribution is deciding what a person reads:
 * a core that is **not proven minimal** must say so, because a reader told
   "these three requirements conflict" assumes all three are needed;
 * the weights that defined "cheapest" are printed, because their defaults are a
-  modelling choice rather than a measurement.
+  modelling choice rather than a measurement;
+* the repaired plan is **re-verified by the kernel before it is printed**, and a
+  constraint the solver models that is still ``VIOLATED`` afterwards is a
+  divergence between the two statements of one rule -- our defect, reported as
+  one, never handed to the user as a success.
 
 Exit codes are asserted as the constants ``cli`` exports, not as bare numbers,
 except for the one this task introduces (``EXIT_INTERNAL``).
@@ -23,6 +27,7 @@ import json
 import random
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -30,10 +35,14 @@ import pytest
 
 from tripverify import cli
 from tripverify.cli import main
+from tripverify.constraints.base import Constraint, default_constraints
+from tripverify.models import Plan
+from tripverify.providers import Provider
 from tripverify.repair import core as core_module
 from tripverify.repair import solve as solve_module
 from tripverify.repair.core import Conflict, EmptyCoreError
 from tripverify.repair.edits import RepairResult
+from tripverify.verdict import Evidence, Verdict, VerdictState
 
 # -- plan files ----------------------------------------------------------------
 
@@ -628,6 +637,135 @@ def test_an_empty_core_is_reported_as_an_internal_error_not_as_no_explanation(
     assert out == ""
     assert "internal error" in err.lower() and "empty-core" in err.lower()
     assert "no explanation" not in err.lower()
+
+
+# -- the round trip, now held by the command and not only by the test suite -------------------
+
+
+class _AlwaysViolated(Constraint):
+    """A stand-in for a modelled constraint that refuses the repaired plan.
+
+    A genuine divergence cannot be produced from a fixture: if one existed,
+    ``model.py`` would be wrong and this suite would already be red. So the
+    only way to exercise the branch is to make the checker disagree on
+    purpose, under a ``constraint_id`` the solver claims to model.
+    """
+
+    constraint_id = "temporal_consistency"
+
+    def check(self, plan: Plan, providers: Mapping[str, Provider]) -> Verdict:
+        return Verdict(
+            constraint_id=self.constraint_id,
+            state=VerdictState.VIOLATED,
+            evidence=Evidence(
+                elements=[0],
+                source_values={},
+                rationale="stub: this constraint never accepts anything",
+                provider_version=None,
+            ),
+        )
+
+
+def _stub_modelled_constraint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Swap ``temporal_consistency`` for one that is always ``VIOLATED``.
+
+    Patched on ``cli``, where the name was imported, so the real registry (and
+    its cache) is untouched and every other constraint still runs.
+    """
+    others = [c for c in default_constraints() if c.constraint_id != "temporal_consistency"]
+
+    def stubbed() -> list[Constraint]:
+        return [_AlwaysViolated(), *others]
+
+    monkeypatch.setattr(cli, "default_constraints", stubbed)
+
+
+def test_repair_reverifies_and_prints_the_result(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The plan is VIOLATED on temporal_consistency before the edits, so a
+    # SATISFIED verdict here can only have come from the *repaired* plan. That
+    # is the whole claim: the command checks what it hands back.
+    code, out, _ = _run(["repair", str(_overlapping_file(tmp_path))], capsys)
+    assert code == cli.EXIT_OK
+    lowered = out.lower()
+    assert "re-verification" in lowered
+    assert "temporal_consistency" in out and "budget_total" in out
+    assert "VIOLATED" not in out
+    assert "divergence" not in lowered
+
+    _, payload = _json(["repair", str(_overlapping_file(tmp_path))], capsys)
+    rv = payload["reverification"]
+    assert rv["verdicts"]["temporal_consistency"] == "SATISFIED"
+    assert sorted(rv["modelled"]) == ["budget_total", "temporal_consistency"]
+    assert rv["divergent"] == []
+
+
+def test_a_repair_that_does_not_verify_clean_exits_nonzero_and_says_so(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub_modelled_constraint(monkeypatch)
+    code, out, _ = _run(["repair", str(_overlapping_file(tmp_path))], capsys)
+
+    assert code == cli.EXIT_DIVERGENCE
+    assert code != cli.EXIT_OK
+    # Not 1 (that is a finding about the plan), not 2 (this run proved
+    # something quite definite), not 64, and not 70 (which prints nothing).
+    assert code not in (cli.EXIT_VIOLATION, cli.EXIT_RUN_INVALID, cli.EXIT_USAGE, cli.EXIT_INTERNAL)
+    lowered = out.lower()
+    assert "divergence" in lowered
+    assert "temporal_consistency" in out
+    # Whose fault it is, said in the message rather than left to be inferred.
+    assert "tripverify" in lowered and "not in your plan" in lowered
+    # The edits are still shown -- with a warning not to apply them.
+    assert "SHIFT_TIME" in out
+
+    _, payload = _json(["repair", str(_overlapping_file(tmp_path))], capsys)
+    assert payload["reverification"]["divergent"] == ["temporal_consistency"]
+    assert payload["exit_code"] == cli.EXIT_DIVERGENCE
+
+
+def test_reverification_covers_only_modelled_constraints(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # opening_hours has no `poi` provider on the CLI path, so it is
+    # UNDECIDABLE for every visit, and budget_conformance has no configured
+    # limit, so it is NOT_APPLICABLE. Neither is a failure: the solver never
+    # claimed to model them, and failing here would make the strict convention
+    # the CLI's implicit default -- the summarisation this library rejects.
+    code, payload = _json(["repair", str(_overlapping_file(tmp_path))], capsys)
+    assert code == cli.EXIT_OK
+    verdicts = payload["reverification"]["verdicts"]
+    assert verdicts["opening_hours"] == "UNDECIDABLE"
+    assert verdicts["budget_conformance"] == "NOT_APPLICABLE"
+    assert payload["reverification"]["divergent"] == []
+    assert "opening_hours" not in payload["reverification"]["modelled"]
+
+    # The command's round trip and the suite's must be the same round trip,
+    # or `tripverify repair` would check less than the tests it replaces.
+    from tests.repair.test_roundtrip import MODELLED_CONSTRAINTS
+
+    assert cli._MODELLED_CONSTRAINTS == MODELLED_CONSTRAINTS
+
+    _, out, _ = _run(["repair", str(_overlapping_file(tmp_path))], capsys)
+    # Reported, and labelled as outside what the solver modelled.
+    assert "opening_hours" in out
+    assert "not modelled" in out.lower()
+
+
+def test_an_infeasible_plan_still_prints_its_conflict_core_unchanged(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # There is no repaired plan, so there is nothing to re-verify, and the
+    # absence must read as "not applicable" rather than as a clean round trip.
+    code, out, _ = _run(["repair", str(_unfixable_file(tmp_path))], capsys)
+    assert code == cli.EXIT_VIOLATION
+    assert "conflict core" in out.lower() and "budget" in out.lower()
+    assert "re-verification" not in out.lower()
+
+    _, payload = _json(["repair", str(_unfixable_file(tmp_path))], capsys)
+    assert payload["reverification"] is None
+    assert payload["state"] == "INFEASIBLE"
 
 
 # -- usage ------------------------------------------------------------------------------------

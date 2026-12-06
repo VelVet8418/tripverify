@@ -294,7 +294,7 @@ flowchart TD
     F -->|是| MCS["最小权重纠正集<br/>SHIFT_TIME / CHANGE_DAY / DROP_ACTIVITY"]
     MCS --> RES["RepairResult.repaired_plan<br/>仅当 status 为 OPTIMAL 时 proven_minimal"]
     F -->|否| CORE["repair.core.extract_conflict<br/>冲突核，按删除法收缩"]
-    RES --> RT["由测试套件守住的往返校验：<br/>对修复后计划跑 verify_all，<br/>被建模的约束上没有 VIOLATED"]
+    RES --> RT["由命令本身守住的往返校验：<br/>打印之前先对修复后计划跑 verify_all，<br/>被建模的约束上出现 VIOLATED 即退出 3"]
 ```
 
 修复就是一个 **最小权重纠正集**。硬约束是计划的可行性要求；软约束说的是「保持
@@ -315,9 +315,27 @@ exit code: 1
 ```
 
 求解器从不读取判定结果：`repair.model` 把 `temporal_consistency` 和
-`budget_total` 重述为 CP-SAT 表达式，于是每条规则都有两份互相独立的陈述，而把
-它们绑在一起的只有往返测试。检查器才是规范——往返测试失败时，改的是 CP-SAT 那
-一侧。
+`budget_total` 重述为 CP-SAT 表达式，于是每条规则都有两份互相独立的陈述。命令交
+回的每一份计划，都会先跑一遍 `verify_all` 再打印，所以这份独立性是在 *你这份*
+计划上被检验的，而不只是在往返测试想得到的那些计划上：
+
+```
+re-verification (the kernel, run again on the repaired plan):
+  [SATISFIED]       temporal_consistency     modelled by the solver
+  [NOT_APPLICABLE]  budget_total             modelled by the solver
+  [UNDECIDABLE]     opening_hours            not modelled -- the repair made no claim about it
+```
+
+`UNDECIDABLE` 只是如实报出，绝不被惩罚：`opening_hours` 与
+`transit_feasibility` 在这条路径上没有 provider，若因此判定失败，等于让 strict
+口径成了这个命令默认的隐含约定。而一条 *被建模的* 约束仍然 `VIOLATED` 则是另一
+回事——那说明同一条规则的 CP-SAT 陈述与内核陈述互相矛盾，这是 tripverify 自己
+的缺陷，不是你计划的问题，此时退出码为 `3`。检查器才是规范——往返校验失败时，改
+的是 CP-SAT 那一侧。
+
+退出码：`0` 修复完成且已证明最小，或本就干净；`1` 不可行，于是打印冲突核而不是
+修复；`2` 本次运行什么都没证明——修复未被证明最小，或在时限内什么也没判定出来；
+`3` 修复后的计划通不过校验；`64` 用法错误；`70` 修复模型自身的内部错误。
 
 它不会做三件事：
 

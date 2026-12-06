@@ -311,7 +311,7 @@ flowchart TD
     F -->|yes| MCS["minimum weighted correction set<br/>SHIFT_TIME / CHANGE_DAY / DROP_ACTIVITY"]
     MCS --> RES["RepairResult.repaired_plan<br/>proven_minimal only if status was OPTIMAL"]
     F -->|no| CORE["repair.core.extract_conflict<br/>conflict core, shrunk by deletion"]
-    RES --> RT["round trip, held by the test suite:<br/>verify_all on the repaired plan returns<br/>no VIOLATED for a modelled constraint"]
+    RES --> RT["round trip, held by the command:<br/>verify_all on the repaired plan before it is printed,<br/>a VIOLATED modelled constraint exits 3"]
 ```
 
 Repair is a **minimum weighted correction set**. The hard constraints are the
@@ -335,9 +335,30 @@ exit code: 1
 
 The solver never reads a verdict: `repair.model` restates
 `temporal_consistency` and `budget_total` as CP-SAT expressions, so the two
-statements of each rule are independent and nothing but the round-trip tests
-holds them together. The checker is the specification — when a round trip
-fails, the CP-SAT side is what changes.
+statements of each rule are independent. Every plan the command hands back is
+run through `verify_all` before it is printed, so that independence is checked
+on *your* plan and not only on the plans the round-trip tests thought of:
+
+```
+re-verification (the kernel, run again on the repaired plan):
+  [SATISFIED]       temporal_consistency     modelled by the solver
+  [NOT_APPLICABLE]  budget_total             modelled by the solver
+  [UNDECIDABLE]     opening_hours            not modelled -- the repair made no claim about it
+```
+
+`UNDECIDABLE` is reported, never punished: `opening_hours` and
+`transit_feasibility` have no provider on this path, and failing on them would
+make the strict convention this command's implicit default. A *modelled*
+constraint that is still `VIOLATED` is another matter — the CP-SAT and kernel
+statements of one rule disagree, which is a defect in tripverify rather than in
+your plan, and it exits `3`. The checker is the specification — when a round
+trip fails, the CP-SAT side is what changes.
+
+Exit codes: `0` repaired and proven minimal, or already clean; `1` infeasible,
+so a conflict core is printed instead of a repair; `2` the run proves nothing —
+the repair is not proven minimal, or nothing was decided in time; `3` the
+repaired plan does not verify; `64` usage; `70` an internal error in the repair
+model.
 
 Three things it will not do:
 
