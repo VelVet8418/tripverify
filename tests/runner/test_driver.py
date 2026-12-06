@@ -24,6 +24,7 @@ from tripverify.runner.scaffold import (
     SYSTEM_PROMPT,
     Task,
     cache_key,
+    render_prompt,
 )
 
 MODEL = "m"
@@ -477,3 +478,54 @@ async def test_empty_batch_is_a_noop(tmp_path: Path) -> None:
     assert isinstance(stats, RunStats)
     assert (stats.attempted, stats.skipped) == (0, 0)
 
+
+
+async def test_tasks_with_identical_prompts_each_get_their_own_generation(
+    tmp_path: Path,
+) -> None:
+    """Two sampled items that read the same are still two items.
+
+    A benchmark's sample can contain the same query with the same candidate
+    list twice, differing only in provenance. The driver used to dedupe on a
+    cache key that excluded ``task_id``, so the second item was treated as
+    already generated: it never got a record, while the denominator still
+    counted it. A silently shrunk sample, invisible in the results table.
+
+    The key now includes ``task_id`` (see ``scaffold.cache_key``), and this
+    pins the behaviour at the driver level. The end-to-end smoke test
+    exercises it too, but only incidentally -- a later edit to that test's
+    task list would quietly remove the protection.
+    """
+    # Built directly: the _task helper derives its query from the id, so it
+    # cannot produce the collision this test is about.
+    identical = [
+        Task(
+            task_id=task_id,
+            query="one day in Xiamen",
+            candidates="A, B",
+            source_benchmark="b",
+        )
+        for task_id in ("a", "b", "c")
+    ]
+    assert len({render_prompt(t) for t in identical}) == 1, (
+        "precondition: these tasks must render to one and the same prompt"
+    )
+
+    led = _ledger(tmp_path)
+    stats = await run_batch(identical, _always_ok(), led, RunConfig(k=1))
+
+    assert stats.attempted == 3
+    # Keys computed from these tasks, not via _key: that helper rebuilds the
+    # task with its own query, which is not the one under test here.
+    assert led.completed_keys() == {cache_key(t, MODEL, 0) for t in identical}
+
+
+async def test_the_same_task_listed_twice_collapses(tmp_path: Path) -> None:
+    # The flip side: a duplicated entry for one task is one generation, not
+    # two. Identical ids mean identical keys, and k is what asks for repeats.
+    led = _ledger(tmp_path)
+    stats = await run_batch(
+        [_task("a"), _task("a")], _always_ok(), led, RunConfig(k=1)
+    )
+    assert stats.attempted == 1
+    assert led.completed_keys() == {_key("a")}
