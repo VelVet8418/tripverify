@@ -570,3 +570,60 @@ def test_every_grid_keeps_the_original_reachable(grid: int) -> None:
     m = build(plan, EditWeights(grid_minutes=grid))
     assert 607 in _domain(m, m.starts[0])
     assert all(v % grid == 0 or v == 607 for v in _domain(m, m.starts[0]))
+
+
+# -- cost accounting and index alignment ---------------------------------------
+
+
+def test_a_drop_costs_exactly_drop_activity_and_nothing_else() -> None:
+    # The phantom charge: if the day penalty were placed on "original day
+    # literal is false", a dropped activity (every day literal false) would pay
+    # change_day on top of drop_activity, inflating total_cost past the sum of
+    # its edits and making drops look dearer than they are. Only an exact
+    # number can see that, so the number is pinned. Several days make the
+    # phantom charge possible; a malformed window makes the drop forced.
+    plan = _plan(_act("Typo", 2, "22:00", "14:00"), days=4)
+    weights = EditWeights()
+    rm = build(plan, weights)
+    solver, status = _solve(rm)
+    assert status == cp_model.OPTIMAL
+    assert solver.boolean_value(rm.dropped[0])
+    assert solver.objective_value == weights.drop_activity
+    # ...and the shift term is zero because the model says so (start is pinned
+    # to the original while dropped), not because the minimiser happened to.
+    assert solver.value(rm.shifts[0]) == 0
+    assert solver.value(rm.starts[0]) == 22 * 60
+
+
+def test_a_dropped_activitys_start_is_pinned_even_without_an_objective() -> None:
+    plan = _plan(_act("A", 1, "09:07", "10:00"))
+    rm = build(plan, EditWeights())
+    rm.model.add(rm.dropped[0] == 1)
+    solver, status = _solve(rm, minimise=False)
+    assert status in (cp_model.OPTIMAL, cp_model.FEASIBLE)
+    assert solver.value(rm.starts[0]) == 9 * 60 + 7
+
+
+def test_modelled_activities_are_mapped_back_when_an_excluded_one_is_in_the_middle() -> None:
+    # [timed, timeless, timed]: every list is indexed by *modelled* activity,
+    # so the second timed activity is entry 1 but plan.activities[2]. A
+    # positional zip against the plan would attribute its edits to the
+    # timeless one. An excluded activity gets no start, no day literals, no
+    # keep/drop literal and no penalty at all, so all the lists stay parallel.
+    plan = _plan(
+        _act("First", 1, "09:00", "10:00"),
+        Activity(poi_name="Middle", day=1),
+        _act("Last", 1, "11:00", "12:00"),
+    )
+    rm = build(plan, EditWeights())
+    assert rm.activity_indices == [0, 2]
+    for parallel in (
+        rm.starts, rm.day_literals, rm.dropped, rm.keeps, rm.shifts, rm.durations
+    ):
+        assert len(parallel) == 2
+    assert [rm.labels[k.index] for k in rm.keeps] == [
+        "First [#0] must stay in the plan",
+        "Last [#2] must stay in the plan",
+    ]
+    assert [(e.activity_index, e.poi_name) for e in rm.exclusions] == [(1, "Middle")]
+    assert not any("Middle" in t for t in rm.labels.values())

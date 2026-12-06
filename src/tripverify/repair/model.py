@@ -425,9 +425,10 @@ def _add_budget(
         if cost is None or cost.amount is None:
             exclude(
                 index,
-                "The cost is unknown, so the true total is unknowable; it is "
-                "not assumed to be zero. Only the known subtotal, which is a "
-                "lower bound on the total, is held to the budget.",
+                "The cost is unknown and is not assumed to be zero. The known "
+                "subtotal, a lower bound on the total, is still held to the "
+                "budget, but satisfying it does not prove the budget holds: "
+                "the true total may be higher than what was summed.",
             )
         elif not cost.amount.is_finite():
             incomparable.append(index)
