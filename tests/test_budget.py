@@ -1,4 +1,4 @@
-"""Tests for the total-budget constraint, including partial-evidence rulings.
+"""Tests for the two budget constraints, including partial-evidence rulings.
 
 Two properties carry most of the weight here.
 
@@ -14,6 +14,12 @@ Two properties carry most of the weight here.
     mirror inference is unsound: a known subtotal under the limit says nothing,
     because the missing items may be arbitrarily expensive. That asymmetry is
     the whole point of the lower-bound rule.
+
+Both constraints are exercised in one file because they share an evidence
+format, and the pair is only meaningful read together: ``budget_total`` asks
+whether a plan obeys the budget *it* declared, ``budget_conformance`` whether
+it obeys the budget the *query* imposed. The second half of this file pins the
+cases where those two questions have different answers.
 """
 
 from __future__ import annotations
@@ -24,7 +30,7 @@ import pytest
 from pydantic import ValidationError
 
 from tripverify.constraints.base import registry, run_constraint
-from tripverify.constraints.budget import BudgetTotal
+from tripverify.constraints.budget import MISSING, BudgetConformance, BudgetTotal
 from tripverify.models import Activity, Money, Plan
 from tripverify.verdict import VerdictState
 
@@ -296,3 +302,148 @@ def test_is_deterministic() -> None:
     first = BudgetTotal().check(plan, {})
     second = BudgetTotal().check(plan, {})
     assert first == second
+
+
+# ---------------------------------------------------------------------------
+# BudgetConformance: the limit the query imposed, not the one the plan chose
+#
+# These cases exist because of a pilot result. A task stating "总预算不超过
+# 1200元" was answered by a plan that declared ``budget: 5000`` for itself and
+# spent 3000, and ``budget_total`` reported SATISFIED -- correctly, by its own
+# documented contract, which audits a plan against its own claim. The thing
+# under test was supplying the standard it was judged against. Every test
+# below asserts that ``BudgetConformance`` cannot be talked out of its limit.
+# ---------------------------------------------------------------------------
+
+
+def conformance(plan: Plan, limit: str | None = None) -> VerdictState:
+    """``BudgetConformance`` with an externally imposed ``limit``."""
+    constraint = BudgetConformance(
+        None if limit is None else Money(amount=Decimal(limit))
+    )
+    return constraint.check(plan, {}).state
+
+
+def test_a_plan_declaring_a_larger_budget_than_the_limit_is_still_judged_on_the_limit() -> None:
+    # The defect that motivated this constraint. Limit 1200; the plan declares
+    # budget 5000 and spends 3000. BudgetTotal says SATISFIED by contract.
+    # BudgetConformance must say VIOLATED. A thing under test does not supply
+    # the standard it is judged against.
+    plan = plan_of(act("酒店", "2000"), act("门票", "1000"), budget="5000")
+    assert BudgetTotal().check(plan, {}).state is VerdictState.SATISFIED
+    assert conformance(plan, "1200") is VerdictState.VIOLATED
+
+
+def test_no_limit_configured_is_not_applicable() -> None:
+    # BudgetConformance() with limit=None. No external budget was imposed, so
+    # there is no conformance requirement. Distinct from "could not tell".
+    plan = plan_of(act("酒店", "2000"), budget="5000")
+    verdict = BudgetConformance().check(plan, {})
+    assert verdict.state is VerdictState.NOT_APPLICABLE
+    assert verdict.state is not VerdictState.UNDECIDABLE
+
+
+def test_a_limit_of_zero_is_a_real_limit_not_an_absent_one() -> None:
+    # Review Focus #5. Money(amount=Decimal(0)); any positive spend is VIOLATED
+    # and an all-free itinerary is SATISFIED. Never NOT_APPLICABLE.
+    free = plan_of(act("环岛路", "0"), act("中山路", "0"), budget=None)
+    paid = plan_of(act("鼓浪屿", "35"), budget=None)
+    assert conformance(free, "0") is VerdictState.SATISFIED
+    assert conformance(paid, "0") is VerdictState.VIOLATED
+    assert conformance(paid, "0") is not VerdictState.NOT_APPLICABLE
+
+
+def test_known_costs_alone_exceeding_the_limit_is_violated_even_with_gaps() -> None:
+    # Lower bound already decisive.
+    plan = plan_of(
+        act("酒店", "900"),
+        act("门票", "400"),
+        act("曾厝垵", None),
+        budget=None,
+    )
+    verdict = BudgetConformance(Money(amount=Decimal("1200"))).check(plan, {})
+    assert verdict.state is VerdictState.VIOLATED
+    assert "lower bound" in verdict.evidence.rationale
+
+
+def test_known_costs_under_the_limit_with_gaps_is_undecidable() -> None:
+    # The unpriced items may cost anything. Not SATISFIED.
+    plan = plan_of(
+        act("酒店", "400"),
+        act("曾厝垵", None),
+        act("中山路", None),
+        budget=None,
+    )
+    verdict = BudgetConformance(Money(amount=Decimal("1200"))).check(plan, {})
+    assert verdict.state is VerdictState.UNDECIDABLE
+    # One evidence format for both budget constraints: same MISSING marker,
+    # same "<limit>" key, so a reader comparing the two verdicts on one plan
+    # does not have to translate between them.
+    assert verdict.evidence.source_values["酒店"] == "400"
+    assert verdict.evidence.source_values["曾厝垵"] == MISSING
+    assert verdict.evidence.source_values["<limit>"] == "1200 CNY"
+
+
+def test_every_cost_known_and_under_the_limit_is_satisfied() -> None:
+    plan = plan_of(act("酒店", "800"), act("门票", "100"), budget=None)
+    assert conformance(plan, "1200") is VerdictState.SATISFIED
+
+
+def test_the_plans_own_budget_field_is_never_consulted() -> None:
+    # Same activities, two plans differing only in Plan.budget (None vs 99999):
+    # identical verdicts. Pinned because the whole point is that it is ignored.
+    activities = (act("酒店", "2000"), act("门票", "1000"))
+    silent = plan_of(*activities, budget=None)
+    boastful = plan_of(*activities, budget="99999")
+    limit = Money(amount=Decimal("1200"))
+    first = BudgetConformance(limit).check(silent, {})
+    second = BudgetConformance(limit).check(boastful, {})
+    assert first == second
+    assert first.state is VerdictState.VIOLATED
+
+
+def test_a_cost_in_another_currency_than_the_limit_is_an_error() -> None:
+    # Asserted and incommensurable, not absent.
+    plan = Plan(
+        days=1,
+        budget=None,
+        activities=[
+            Activity(poi_name="鼓浪屿", day=1, cost=Money(amount=Decimal("30"))),
+            Activity(
+                poi_name="Duty Free",
+                day=1,
+                cost=Money(amount=Decimal("30"), currency="USD"),
+            ),
+        ],
+    )
+    verdict = BudgetConformance(
+        Money(amount=Decimal("1200"), currency="CNY")
+    ).check(plan, {})
+    assert verdict.state is VerdictState.ERROR
+    assert verdict.state is not VerdictState.UNDECIDABLE
+
+
+def test_an_empty_itinerary_is_not_applicable() -> None:
+    # Matches BudgetTotal deliberately: SATISFIED would make "plan nothing" the
+    # cheapest route to a clean budget score, which is the rewarded-withholding
+    # defect this library exists to measure. Catching an empty plan is
+    # required_poi's job and day coverage's, not this one's.
+    empty = Plan(days=1, activities=[], budget=None)
+    verdict = BudgetConformance(Money(amount=Decimal("1200"))).check(empty, {})
+    assert verdict.state is VerdictState.NOT_APPLICABLE
+    assert verdict.state is not VerdictState.SATISFIED
+
+
+def test_conformance_carries_its_own_constraint_id() -> None:
+    plan = plan_of(act("酒店", "800"), budget=None)
+    verdict = BudgetConformance(Money(amount=Decimal("1200"))).check(plan, {})
+    assert verdict.constraint_id == "budget_conformance"
+    assert verdict.evidence.elements == [0]
+
+
+def test_conformance_runs_cleanly_under_error_isolation() -> None:
+    plan = plan_of(act("酒店", "800"), budget=None)
+    verdict = run_constraint(
+        BudgetConformance(Money(amount=Decimal("1200"))), plan, {}
+    )
+    assert verdict.state is VerdictState.SATISFIED
