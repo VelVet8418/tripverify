@@ -118,6 +118,37 @@ dropped in silence.
 Exit codes: `0` clean, `1` something was violated, `2` the run itself was not
 valid (too many `ERROR`s to trust), `64` bad usage.
 
+## Running a batch
+
+Generating plans is a separate concern from judging them, and the split is
+deliberate: the judgment kernel must never acquire a network dependency, so
+the model-calling half lives behind an extra.
+
+```bash
+pip install "tripverify[runner]"
+tripverify run tasks.jsonl --models models.json --ledger out.jsonl -k 3
+```
+
+The runner exists because a benchmark run is tens of thousands of calls over
+several days, and the two ways that goes wrong are both silent:
+
+- **A crash mid-run.** Every generation is keyed on
+  `(scaffold_version, task_id, model_id, prompt_hash, k_index)` and appended
+  to a JSONL ledger. Rerunning the same command resumes; a ledger whose last
+  line was cut in half by the crash loses that line and nothing else.
+- **A gateway failing on your behalf.** Outcomes are `OK` / `PARSE_FAIL` /
+  `REFUSED` / `TRANSPORT_FAIL`, and the last one is **not** treated as done.
+  A 503 is the harness's failure, not the model's: counting it as complete
+  would drop that item from the experiment while the denominator still
+  counted it. Rates attributed to a model exclude it; a separate
+  `transport_fail_rate` reports the run's own health.
+
+The prompt protocol is frozen as `scaffold-v1` — single turn, no tools, forced
+JSON, temperature 0.7, one parse retry, 8192 output tokens — and shipped with
+the package. Changing any of it ships as `scaffold-v2` and reruns, because a
+score produced under a silently edited protocol is not comparable to one that
+came before it.
+
 ## Design rules
 
 - **The judgment kernel calls no language model and touches no network.** Same
@@ -134,9 +165,9 @@ valid (too many `ERROR`s to trust), `64` bad usage.
 
 ## Status
 
-Early. The core verdict semantics, the constraint kernel, format adapters and
-the CLI are implemented and tested; the solver-based repair layer, the Xiamen
-fixture and the MCP server are not yet.
+Early. Implemented and tested: the verdict semantics, the constraint kernel,
+format adapters, the verify CLI, and the batch runner. Not yet: the
+solver-based repair layer, the Xiamen fixture, and the MCP server.
 
 Issues and PRs welcome — especially disagreements about where a verdict
 boundary should sit. Those are the interesting bugs.
