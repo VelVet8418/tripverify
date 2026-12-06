@@ -182,3 +182,65 @@ def test_truncated_json_mentioning_a_refusal_phrase_is_parse_fail() -> None:
 
 def test_refusal_with_no_json_after_failed_fence_is_refused() -> None:
     assert parse_response("```\nI'm sorry, I can't do that.\n```") == (Outcome.REFUSED, None)
+
+
+# ---------------------------------------------------------------------------
+# a top-level array is the same error with or without surrounding prose
+# ---------------------------------------------------------------------------
+
+
+def test_array_in_prose_is_parse_fail_like_a_bare_array() -> None:
+    """Wrapping the plan in an array is one error, not two.
+
+    A bare ``[{...}]`` was already PARSE_FAIL: the schema mandates an
+    object, and an array is the model ignoring it. The same response with a
+    preamble used to come back OK, because the brace scan reached inside the
+    array and lifted the first element out.
+
+    The measured PARSE_FAIL rate must not depend on whether the model
+    happened to write an opening sentence. Arbitrary edge-case handling in a
+    scorer is precisely what this project exists to object to, and shipping
+    it here would be the critique applied to everyone but ourselves.
+    """
+    bare = parse_response('[{"days": 1}]')
+    with_prose = parse_response('Result: [{"days": 1}]')
+    assert bare == with_prose == (Outcome.PARSE_FAIL, None)
+
+
+def test_array_in_prose_with_trailing_text_is_parse_fail() -> None:
+    assert parse_response('Here you go: [{"days": 1}] -- enjoy!') == (
+        Outcome.PARSE_FAIL,
+        None,
+    )
+
+
+def test_multi_element_array_is_parse_fail_not_a_lucky_first_pick() -> None:
+    # There is no principled way to choose among several plans, which is the
+    # clearest sign that unwrapping an array is the wrong behaviour.
+    assert parse_response('Plans: [{"days": 1}, {"days": 2}]') == (
+        Outcome.PARSE_FAIL,
+        None,
+    )
+
+
+def test_a_bracket_in_the_preamble_does_not_block_a_real_object() -> None:
+    # `[A]` is not valid JSON, so scanning must continue past it rather than
+    # treating the first bracket as a top-level array.
+    assert parse_response('Option [A]: {"days": 1}') == (Outcome.OK, {"days": 1})
+
+
+def test_a_json_array_inside_the_object_is_untouched() -> None:
+    # Arrays are legitimate *within* a plan; only a top-level one is wrong.
+    text = 'Plan: {"days": 1, "activities": [{"poi_name": "X"}]}'
+    outcome, obj = parse_response(text)
+    assert outcome is Outcome.OK
+    assert obj == {"days": 1, "activities": [{"poi_name": "X"}]}
+
+
+def test_object_before_array_still_parses() -> None:
+    # Whichever valid JSON value comes first decides, and here it is the
+    # object.
+    assert parse_response('{"days": 1} and also [{"days": 2}]') == (
+        Outcome.OK,
+        {"days": 1},
+    )

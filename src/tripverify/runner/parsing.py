@@ -82,14 +82,18 @@ def _loads(text: str) -> tuple[bool, Any]:
         return False, None
 
 
-def _balanced_object_end(text: str, start: int) -> int | None:
-    """Index one past the ``}`` matching the ``{`` at ``start``, or ``None``.
+def _balanced_end(text: str, start: int) -> int | None:
+    """Index one past the bracket matching the one at ``start``, or ``None``.
 
     A depth counter that tracks string literals and backslash escapes, so a
-    brace inside a string (``"close with } please"``) does not move the
+    bracket inside a string (``"close with } please"``) does not move the
     depth and an escaped quote (``\\"``) does not end the string early.
     Slicing first-``{`` to last-``}`` breaks on trailing prose containing a
     brace; first-``{`` to first-``}`` breaks on every nested object.
+
+    Both bracket kinds move one shared depth counter, which is sound for
+    well-formed JSON and is all that matters: a span whose brackets
+    interleave wrongly fails :func:`_loads` on the next line anyway.
     """
     depth = 0
     in_string = False
@@ -105,30 +109,54 @@ def _balanced_object_end(text: str, start: int) -> int | None:
                 in_string = False
         elif ch == '"':
             in_string = True
-        elif ch == "{":
+        elif ch in "{[":
             depth += 1
-        elif ch == "}":
+        elif ch in "}]":
             depth -= 1
             if depth == 0:
                 return i + 1
     return None
 
 
-def _scan_for_object(text: str) -> dict[str, Any] | None:
-    """First brace-balanced span in ``text`` that parses as a JSON object.
 
-    Every ``{`` is tried in turn, so a stray ``{placeholder}`` or an
-    unbalanced ``{`` in the preamble cannot hide the real object after it.
+def _scan_for_value(text: str) -> tuple[bool, dict[str, Any] | None]:
+    """First balanced span in ``text`` that parses as a JSON object or array.
+
+    Returns ``(definitive, obj)`` with the same meaning as
+    :func:`_extract_object`: an object is the answer, an **array** is a
+    complete answer of the wrong shape and must not be mined for the object
+    inside it.
+
+    That last point is why this scans for ``[`` as well as ``{``. A bare
+    ``[{...}]`` was always ``PARSE_FAIL`` — the schema mandates one object —
+    but an object-scan would reach inside the array whenever prose sat around
+    it, so ``Result: [{...}]`` came back ``OK`` while ``[{...}]`` did not. One
+    model behaviour, two verdicts, decided by whether the model wrote an
+    opening sentence. A multi-element array makes the point plainly: there is
+    no principled way to pick among several plans.
+
+    Every bracket is tried in turn, so a stray ``{placeholder}``, an
+    unbalanced ``{``, or a non-JSON ``[A]`` in the preamble cannot hide the
+    real value after it. An array *inside* an object is untouched: only the
+    outermost value's shape is at issue.
     """
-    pos = text.find("{")
+    pos = next(
+        (i for i, ch in enumerate(text) if ch in "{["),
+        -1,
+    )
     while pos != -1:
-        end = _balanced_object_end(text, pos)
+        end = _balanced_end(text, pos)
         if end is not None:
             ok, value = _loads(text[pos:end])
             if ok and isinstance(value, dict):
-                return value
-        pos = text.find("{", pos + 1)
-    return None
+                return False, value
+            if ok and isinstance(value, list):
+                return True, None
+        pos = next(
+            (i for i in range(pos + 1, len(text)) if text[i] in "{["),
+            -1,
+        )
+    return False, None
 
 
 def _extract_object(text: str) -> tuple[bool, dict[str, Any] | None]:
@@ -148,7 +176,7 @@ def _extract_object(text: str) -> tuple[bool, dict[str, Any] | None]:
         if ok:
             return (False, value) if isinstance(value, dict) else (True, None)
 
-    return False, _scan_for_object(text)
+    return _scan_for_value(text)
 
 
 def _looks_like_refusal(text: str) -> bool:
