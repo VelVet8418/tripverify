@@ -88,6 +88,8 @@ Constraints registered in the `tripverify.constraints` entry point group:
 | `transit_feasibility` | Travel time for each adjacent leg against the idle time left, from the `routing` provider only | `tripverify.constraints.transit` |
 | `logical_consistency` | Bilocation: two activities claiming the identical interval on the same day | `tripverify.constraints.structural` |
 | `required_poi` | Literal presence of explicitly named POIs; takes a `names` argument, so it is not instantiable from a bare entry point and must be passed to `verify_all` | `tripverify.constraints.structural` |
+| `opening_hours` | Each visit against the POI's published window, from the `poi` provider only; cross-midnight on both sides; a `00:00`–`00:00` window is `UNDECIDABLE` because "open all day" and "hours unrecorded" are the same six characters | `tripverify.constraints.hours` |
+| `budget_conformance` | Total spending against a limit the *query* imposed; the plan's own `budget` field is never consulted | `tripverify.constraints.budget` |
 
 Optional extras, and what each pulls in:
 
@@ -382,14 +384,17 @@ Early. Implemented and tested: the verdict semantics, the constraint kernel,
 format adapters, the verify CLI, the batch runner, and the repair layer. Not
 yet: the Xiamen opening-hours fixture, routing providers, and the MCP server.
 
-Until the fixture exists there is no opening-hours checker, which is worth
-stating plainly because we were caught by it ourselves: twelve
+`opening_hours` exists because we were caught without it: twelve
 model-generated Xiamen itineraries all verified clean, and three of them put
 an island visit after the last ferry. Nothing in the output hinted that
-opening hours had never been looked at. `verify_all(plan, expected=[...])`
-now reports a constraint you asked for and did not get as `UNDECIDABLE`, so
-the gap is visible rather than silent — but the checker itself is still
-missing.
+opening hours had never been looked at. The claimed 12/12 was really 9/12.
+
+It is now a registered constraint, with one caveat worth stating as plainly:
+**it needs a `poi` provider to say anything.** With no provider configured it
+reports `UNDECIDABLE` for every visit, which is honest but is not a check.
+Point it at a POI table — `TableProvider.from_jsonl(...)` under the key
+`poi` — and it judges. The Xiamen fixture that would ship such a table is
+still outstanding.
 
 Issues and PRs welcome — especially disagreements about where a verdict
 boundary should sit. Those are the interesting bugs.

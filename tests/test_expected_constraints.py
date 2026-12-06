@@ -31,6 +31,18 @@ from tripverify.models import Activity, Money, Plan
 from tripverify.verdict import VerdictState
 
 
+#: A constraint id that is deliberately not registered and never will be.
+#:
+#: These tests used to say ``"opening_hours"`` here, because at the time that
+#: was a real gap: the id named a checker the package documented and did not
+#: have. Implementing it broke two of these tests, which is the correct
+#: outcome -- they were pinning the behaviour of asking for a checker that
+#: does not exist, and that example had stopped being one. A name no entry
+#: point will ever claim keeps the property under test without tying it to
+#: whichever gap happens to be open.
+_ABSENT = "a_checker_nobody_has_written"
+
+
 def _plan() -> Plan:
     return Plan(
         days=1,
@@ -48,8 +60,8 @@ def _plan() -> Plan:
 
 
 def test_expected_constraint_that_is_not_registered_is_reported() -> None:
-    verdicts = verify_all(_plan(), expected=["opening_hours"])
-    missing = [v for v in verdicts if v.constraint_id == "opening_hours"]
+    verdicts = verify_all(_plan(), expected=[_ABSENT])
+    missing = [v for v in verdicts if v.constraint_id == _ABSENT]
     assert len(missing) == 1
     assert missing[0].state is VerdictState.UNDECIDABLE
 
@@ -60,11 +72,11 @@ def test_the_rationale_says_the_checker_was_absent_not_that_data_was() -> None:
     # must be able to tell which one happened.
     (v,) = [
         v
-        for v in verify_all(_plan(), expected=["opening_hours"])
-        if v.constraint_id == "opening_hours"
+        for v in verify_all(_plan(), expected=[_ABSENT])
+        if v.constraint_id == _ABSENT
     ]
     assert "not registered" in v.evidence.rationale
-    assert v.evidence.source_values == {"expected_constraint": "opening_hours"}
+    assert v.evidence.source_values == {"expected_constraint": _ABSENT}
 
 
 def test_expected_constraints_count_towards_the_denominator() -> None:
@@ -73,7 +85,7 @@ def test_expected_constraints_count_towards_the_denominator() -> None:
 
     without = aggregate(Report(plan_id="p", verdicts=verify_all(_plan())))
     with_ = aggregate(
-        Report(plan_id="p", verdicts=verify_all(_plan(), expected=["opening_hours"]))
+        Report(plan_id="p", verdicts=verify_all(_plan(), expected=[_ABSENT]))
     )
     # strict counts UNDECIDABLE as failure, so declaring an expectation you
     # cannot meet must lower the strict score, never raise it.
@@ -88,9 +100,9 @@ def test_an_expected_constraint_that_did_run_is_not_duplicated() -> None:
 
 
 def test_expected_is_order_independent_and_deduplicated() -> None:
-    a = verify_all(_plan(), expected=["opening_hours", "crowding", "opening_hours"])
+    a = verify_all(_plan(), expected=[_ABSENT, "crowding", _ABSENT])
     ids = [v.constraint_id for v in a]
-    assert ids.count("opening_hours") == 1
+    assert ids.count(_ABSENT) == 1
     assert ids.count("crowding") == 1
 
 
@@ -101,7 +113,7 @@ def test_no_expectation_means_no_extra_verdicts() -> None:
 
 
 def test_expected_rejects_a_bare_string() -> None:
-    # expected="opening_hours" would iterate as characters and silently
+    # expected="never_registered" would iterate as characters and silently
     # produce sixteen nonsense verdicts.
     with pytest.raises(TypeError):
-        verify_all(_plan(), expected="opening_hours")  # type: ignore[arg-type]
+        verify_all(_plan(), expected="never_registered")  # type: ignore[arg-type]

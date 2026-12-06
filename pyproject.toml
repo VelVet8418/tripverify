@@ -71,9 +71,12 @@ temporal_consistency = "tripverify.constraints.temporal:TemporalConsistency"
 transit_feasibility = "tripverify.constraints.transit:TransitFeasibility"
 logical_consistency = "tripverify.constraints.structural:LogicalConsistency"
 required_poi = "tripverify.constraints.structural:RequiredPOI"
+opening_hours = "tripverify.constraints.hours:OpeningHours"
+budget_conformance = "tripverify.constraints.budget:BudgetConformance"
 
 [project.entry-points."tripverify.providers"]
 null = "tripverify.providers.null:NullProvider"
+table = "tripverify.providers.table:TableProvider"
 
 [tool.setuptools.packages.find]
 where = ["src"]

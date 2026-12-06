@@ -87,6 +87,8 @@ UNDECIDABLE      transit_feasibility
 | `transit_feasibility` | 每段相邻行程的通行时间对计划留出的空闲时间，通行时间只来自 `routing` provider | `tripverify.constraints.transit` |
 | `logical_consistency` | 同日两个活动声称占用完全相同的时间区间，即一人分身 | `tripverify.constraints.structural` |
 | `required_poi` | 显式点名的 POI 是否字面出现；它需要 `names` 参数，因此无法由裸 entry point 实例化，必须由调用方传给 `verify_all` | `tripverify.constraints.structural` |
+| `opening_hours` | 每次参观是否落在该 POI 公布的营业时间内，数据仅来自 `poi` provider；两侧均支持跨午夜；`00:00`–`00:00` 判为 `UNDECIDABLE`，因为「全天开放」与「营业时间未记录」是同样的六个字符 | `tripverify.constraints.hours` |
+| `budget_conformance` | 总花费是否符合**题目**给出的上限；行程自己声明的 `budget` 字段一概不看 | `tripverify.constraints.budget` |
 
 可选 extras 及各自引入的依赖：
 
@@ -354,11 +356,15 @@ ICAPS-06）：你要的是改动最少的那份自己的行程，而不是一份
 runner，以及修复层。尚未完成：厦门开放时间 fixture、路径规划 provider，以及
 MCP server。
 
-在 fixture 存在之前，没有开放时间检查器。这一点值得明说，因为我们自己就被它坑
-过：十二份模型生成的厦门行程全部校验通过，其中三份把上岛安排在了当天最后一班渡
-轮之后。输出里没有任何地方提示过「开放时间从未被看过」。现在
-`verify_all(plan, expected=[...])` 会把你要求过、却没有得到的约束报成
-`UNDECIDABLE`，于是这个空缺是可见的而不是无声的——但检查器本身仍然缺失。
+`opening_hours` 之所以存在，是因为我们自己被它坑过：十二份模型生成的厦门行程
+全部校验通过，其中三份把上岛安排在了当天最后一班渡轮之后。输出里没有任何地方
+提示过「开放时间从未被看过」。所谓的 12/12，真实准确率是 9/12。
+
+它现在是一个已注册的约束，但有一条同样需要明说的前提：**它需要一个 `poi`
+provider 才能说出任何东西。** 没有配置 provider 时，它对每次参观都报
+`UNDECIDABLE`——这是诚实的，但不是一次检查。给它一张 POI 表（以 `poi` 为键传入
+`TableProvider.from_jsonl(...)`），它才会作出判定。能提供这张表的厦门 fixture
+仍未完成。
 
 欢迎提 issue 和 PR——尤其欢迎关于判定边界该划在哪里的分歧。那些才是有意思的
 bug。
