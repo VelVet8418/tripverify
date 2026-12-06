@@ -97,6 +97,14 @@ def test_an_explanation_timeout_leaves_the_core_empty_not_the_result_broken(
     assert result.feasible is False
     assert result.conflict_core == []
     assert result.conflict_proven_minimal is None
+    # And the empty core is not left ambiguous. "No core because the search
+    # ran out of time" and "no core because there was nothing to explain"
+    # are different facts, and a reader cannot tell them apart from an empty
+    # list alone -- the same conflation as ERROR folded into UNDECIDABLE.
+    assert result.conflict_unavailable, (
+        "an empty core must say why it is empty"
+    )
+    assert "deadline" in result.conflict_unavailable
 
 
 def test_an_empty_core_bug_is_not_swallowed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -121,3 +129,18 @@ def test_explaining_does_not_change_the_repair_itself() -> None:
     before = repair(_fixable())
     after = repair(_fixable())
     assert (before.total_cost, before.edits) == (after.total_cost, after.edits)
+
+
+def test_a_feasible_result_cannot_claim_an_explanation_was_unavailable() -> None:
+    # The field only makes sense for an infeasible result that has no core.
+    # Allowing it elsewhere would let a successful repair carry a note about
+    # an explanation nobody needed.
+    result = repair(_fixable())
+    assert result.conflict_unavailable is None
+
+
+def test_an_explained_infeasibility_has_nothing_unavailable() -> None:
+    result = repair(_unfixable())
+    assert result.conflict_core and result.conflict_unavailable is None, (
+        "a core and a reason for having none are mutually exclusive"
+    )
