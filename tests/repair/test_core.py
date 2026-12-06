@@ -512,3 +512,57 @@ def test_a_model_build_produces_never_returns_an_empty_core(plan: Plan) -> None:
 @given(plan=feasible_plan())
 def test_a_plan_the_verifier_accepts_has_no_core(plan: Plan) -> None:
     assert extract_core(build(plan, EditWeights())) == []
+
+
+# -- a core must not depend on what the caller was minimising -----------------
+
+
+def _one_activity_negative_budget() -> Plan:
+    return Plan(
+        days=1,
+        budget=Money(amount=Decimal("-6.02")),
+        activities=[
+            Activity(
+                poi_name="X",
+                day=1,
+                start=time(9, 0),
+                end=time(10, 0),
+                cost=Money(amount=Decimal("0")),
+            )
+        ],
+    )
+
+
+def test_an_objective_on_the_model_does_not_corrupt_the_core() -> None:
+    """Explanation must not depend on whether the caller optimised first.
+
+    ``repair()`` adds a minimisation objective before solving, and this
+    module clones whatever model it is handed. With the objective present,
+    CP-SAT returned four assumption indices for a plan whose conflict is a
+    single requirement: one index twice, plus an irrelevant no-overlap
+    requirement for a plan holding one activity. ``shrink`` could not help,
+    because duplicate entries share an index, so dropping "one" drops both
+    and the remainder stays infeasible.
+
+    A core states which requirements conflict. It cannot depend on what the
+    caller happened to be minimising.
+    """
+    plan = _one_activity_negative_budget()
+    bare = extract_conflict(build(plan, EditWeights()))
+
+    optimised = build(plan, EditWeights())
+    optimised.model.add_assumptions(optimised.assumptions)
+    optimised.model.minimize(sum(v * w for v, w in optimised.penalties))
+
+    assert extract_conflict(optimised).labels == bare.labels
+
+
+def test_a_core_never_repeats_a_requirement() -> None:
+    # A repeated label is not untidiness. A core holding one requirement
+    # twice cannot be minimal, so returning it with proven_minimal=True is
+    # a false claim, not a cosmetic one.
+    rm = build(_one_activity_negative_budget(), EditWeights())
+    rm.model.minimize(sum(v * w for v, w in rm.penalties))
+    conflict = extract_conflict(rm)
+    assert len(conflict.labels) == len(set(conflict.labels))
+    assert len(conflict.indices) == len(set(conflict.indices))

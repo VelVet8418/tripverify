@@ -105,6 +105,34 @@ class Conflict:
     proven_minimal: bool
 
 
+def _explanation_copy(rm: RepairModel) -> cp_model.CpModel:
+    """A copy of the model carrying its constraints and nothing else.
+
+    The caller's model may already hold an objective and a set of
+    assumptions: :func:`~tripverify.repair.solve.repair` adds both before
+    solving, and ``clone()`` copies them. Explaining needs neither, and
+    inheriting them is not merely wasteful:
+
+    * the inherited assumptions are a **subset** of the explanation
+      assumptions, so appending ours put the same literals in the list
+      twice. CP-SAT then returned the same proto index twice, and
+      :func:`shrink` could not remove the repeat -- duplicate entries share
+      one index, so dropping "one" drops both and the rest stays
+      infeasible. The result was a core reported as proven minimal while
+      naming one requirement twice, which a minimal core cannot do;
+    * with the objective present the returned set also grew beyond the
+      conflict, naming a no-overlap requirement for a plan holding a single
+      activity.
+
+    A core states which requirements cannot hold together. That must not
+    depend on what the caller happened to be minimising.
+    """
+    model = rm.model.clone()
+    model.proto.assumptions.clear()
+    model.proto.clear_objective()
+    return model
+
+
 def _clock() -> float:
     return time.monotonic()
 
@@ -121,7 +149,7 @@ def _solve_assuming(
     Returns ``(status, core)``; ``core`` is the solver's sufficient set and is
     only meaningful for ``INFEASIBLE``.
     """
-    model = rm.model.clone()
+    model = _explanation_copy(rm)
     model.add_assumptions([model.get_bool_var_from_proto_index(i) for i in indices])
     solver = cp_model.CpSolver()
     solver.parameters.num_workers = 1
