@@ -39,7 +39,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict
 
 from tripverify.runner.outcome import redact
-from tripverify.runner.scaffold import MAX_OUTPUT_TOKENS, TEMPERATURE
+from tripverify.runner.scaffold import MAX_OUTPUT_TOKENS, TEMPERATURE, THINKING
 
 __all__ = [
     "Completion",
@@ -76,6 +76,24 @@ class ModelSpec(BaseModel):
 
     label: str | None = None
     """Optional human-readable name for reports."""
+
+    supports_thinking_control: bool = True
+    """Whether the gateway accepts ``scaffold-v1``'s ``thinking`` parameter.
+
+    ``scaffold-v1`` fixes extended thinking **off**, because a model left to
+    think and a model told not to are two different objects of measurement.
+    Measured on GLM-4.6, reasoning consumed 3033 of 3405 output tokens — 89%
+    of a budget the scaffold caps at 8192 — so an item that reasons at length
+    can exhaust the cap, truncate its answer, and be recorded as
+    ``PARSE_FAIL``: a harness artefact read as the model failing to emit
+    valid JSON.
+
+    Set this to ``False`` for a gateway that rejects the parameter. Results
+    from such a model belong in a column of their own: thinking was left on,
+    and saying so is the only honest option. Defaulting to ``True`` means a
+    spec that simply omitted the field cannot pass itself off as one where
+    thinking was deliberately controlled.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,6 +219,8 @@ class OpenAICompatibleClient(ModelClient):
             "temperature": TEMPERATURE,
             "max_tokens": MAX_OUTPUT_TOKENS,
         }
+        if self._spec.supports_thinking_control:
+            payload["thinking"] = THINKING
         headers = {"Authorization": f"Bearer {self._key}"}
 
         # Failures are recorded in ``problem`` and raised after the ``try`` so

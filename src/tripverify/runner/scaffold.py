@@ -47,6 +47,7 @@ __all__ = [
     "SCAFFOLD_VERSION",
     "SYSTEM_PROMPT",
     "TEMPERATURE",
+    "THINKING",
     "Task",
     "cache_key",
     "prompt_sha256",
@@ -64,6 +65,23 @@ MAX_OUTPUT_TOKENS: Final[int] = 8192
 
 #: Extra attempts after an unparseable response (same prompt, same temperature).
 PARSE_RETRIES: Final[int] = 1
+
+#: Extended thinking, fixed **off**.
+#:
+#: A model left to think and a model told not to are two different objects of
+#: measurement, so leaving this unspecified would make results from the same
+#: model incomparable with each other. Measured on GLM-4.6: reasoning consumed
+#: 3033 of 3405 output tokens, 89% of a budget :data:`MAX_OUTPUT_TOKENS` caps
+#: at 8192. An item that reasons at length can therefore exhaust the cap and
+#: have its answer truncated, which surfaces as ``PARSE_FAIL`` — a harness
+#: artefact read as the model failing to emit valid JSON.
+#:
+#: The wire form is the one GLM-family gateways accept, verified against
+#: ``open.bigmodel.cn`` on 2026-12-06 (reasoning tokens 121/84 with the
+#: parameter absent, 17/11 with it present, on a prompt that needs
+#: arithmetic). Gateways that reject it are declared with
+#: ``ModelSpec(supports_thinking_control=False)`` and reported separately.
+THINKING: Final[dict[str, str]] = {"type": "disabled"}
 
 #: Fixed system prompt. FROZEN -- see the module docstring.
 SYSTEM_PROMPT: Final[str] = (

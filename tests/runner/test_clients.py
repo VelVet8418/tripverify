@@ -363,3 +363,69 @@ def test_core_package_does_not_import_httpx() -> None:
         [sys.executable, "-I", "-c", code], capture_output=True, text=True
     )
     assert result.returncode == 0, result.stderr
+
+
+# ---------------------------------------------------------------------------
+# thinking mode (scaffold-v1 item 9, decision D36)
+# ---------------------------------------------------------------------------
+
+
+def _capture() -> tuple[list[httpx.Request], httpx.AsyncClient]:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": '{"days": 1}'}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            },
+        )
+
+    return seen, httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+async def test_thinking_is_disabled_on_the_wire_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """scaffold-v1 fixes thinking off, so the request must say so.
+
+    A model left to think and a model told not to are two different objects
+    of measurement. Measured on GLM-4.6, reasoning consumed 3033 of 3405
+    output tokens -- 89% of a budget the scaffold caps at 8192. Leaving it
+    unspecified means a long-reasoning item can exhaust the cap, truncate
+    its answer, and be recorded as PARSE_FAIL: a harness artefact read as
+    the model failing to emit valid JSON.
+    """
+    monkeypatch.setenv("TV_TEST_KEY", "sk-not-real")
+    seen, http = _capture()
+    client = OpenAICompatibleClient(_spec(api_key_env="TV_TEST_KEY"), http)
+    await client.complete("sys", "user")
+    body = json.loads(seen[0].content)
+    assert body["thinking"] == {"type": "disabled"}
+
+
+async def test_thinking_can_be_left_to_the_gateway_for_models_that_reject_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Not every gateway accepts the parameter, and a 400 is worse than a gap.
+
+    Such models are reported in a column of their own rather than mixed in
+    with the ones where thinking was actually off -- the comparison is
+    unsound either way, and the spec records which it is.
+    """
+    monkeypatch.setenv("TV_TEST_KEY", "sk-not-real")
+    seen, http = _capture()
+    spec = _spec(api_key_env="TV_TEST_KEY").model_copy(
+        update={"supports_thinking_control": False}
+    )
+    await OpenAICompatibleClient(spec, http).complete("sys", "user")
+    assert "thinking" not in json.loads(seen[0].content)
+
+
+def test_spec_records_thinking_support_explicitly() -> None:
+    # Defaults to True: the common case is a gateway that accepts it, and a
+    # spec that silently omitted the field would be indistinguishable from
+    # one where thinking was deliberately left on.
+    assert _spec().supports_thinking_control is True
