@@ -283,10 +283,31 @@ def default_constraints() -> list[Constraint]:
 # ---------------------------------------------------------------------------
 
 
+def _unavailable_verdict(constraint_id: str) -> Verdict:
+    """A verdict for a constraint the caller expected but that did not run."""
+    return Verdict(
+        constraint_id=constraint_id,
+        state=VerdictState.UNDECIDABLE,
+        evidence=Evidence(
+            elements=[],
+            source_values={"expected_constraint": constraint_id},
+            rationale=(
+                f"Constraint {constraint_id!r} was expected but is not "
+                f"registered, so this aspect of the plan was never examined. "
+                f"Absence of a checker is missing information, not a clean "
+                f"result: reporting nothing here would assert that nothing "
+                f"is wrong when the truth is that nobody looked."
+            ),
+            provider_version=None,
+        ),
+    )
+
+
 def verify_all(
     plan: Plan,
     providers: Mapping[str, Provider] | None = None,
     constraints: Sequence[Constraint | type[Constraint]] | None = None,
+    expected: Sequence[str] | None = None,
 ) -> list[Verdict]:
     """Run every constraint against ``plan`` and collect all verdicts.
 
@@ -297,7 +318,39 @@ def verify_all(
 
     ``constraints=None`` means "everything discoverable", i.e.
     :func:`default_constraints`.
+
+    ``expected`` names constraints the caller requires to have been checked.
+    Any of them that produced no verdict — because no such checker is
+    registered, or because the installed set does not include it — gets an
+    ``UNDECIDABLE`` verdict saying so.
+
+    That argument exists because of a real failure. Twelve model-generated
+    itineraries were verified and reported as fully ``SATISFIED``; three of
+    them scheduled an island visit after the last ferry of the day. No
+    opening-hours checker was registered, so the report never mentioned
+    opening hours at all, and "I did not look" was indistinguishable from
+    "I looked and it was fine". That is fail-open, the same defect this
+    library exists to criticise, reached by a different route: not an
+    unmatched branch falling through, but an absent checker falling out of
+    the report.
+
+    The library already made missing *data* visible — a provider returning
+    ``NoData`` yields ``UNDECIDABLE``. ``expected`` extends the same
+    discipline to a missing *checker*. An expectation you cannot meet
+    lowers the strict score; silence would have raised it.
     """
+    if isinstance(expected, str):
+        raise TypeError(
+            "expected must be a sequence of constraint ids, not a bare string "
+            "(a string would iterate as individual characters)"
+        )
     selected: Sequence[Constraint | type[Constraint]]
     selected = default_constraints() if constraints is None else constraints
-    return [run_constraint(c, plan, providers) for c in selected]
+    verdicts = [run_constraint(c, plan, providers) for c in selected]
+    if not expected:
+        return verdicts
+    produced = {v.constraint_id for v in verdicts}
+    for constraint_id in dict.fromkeys(expected):  # dedupe, keep order
+        if constraint_id not in produced:
+            verdicts.append(_unavailable_verdict(constraint_id))
+    return verdicts
