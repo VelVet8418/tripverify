@@ -144,10 +144,72 @@ several days, and the two ways that goes wrong are both silent:
   `transport_fail_rate` reports the run's own health.
 
 The prompt protocol is frozen as `scaffold-v1` — single turn, no tools, forced
-JSON, temperature 0.7, one parse retry, 8192 output tokens — and shipped with
-the package. Changing any of it ships as `scaffold-v2` and reruns, because a
-score produced under a silently edited protocol is not comparable to one that
-came before it.
+JSON, temperature 0.7, one parse retry, 8192 output tokens, extended thinking
+off — and shipped with the package. Changing any of it ships as `scaffold-v2`
+and reruns, because a score produced under a silently edited protocol is not
+comparable to one that came before it.
+
+## Fixing a plan
+
+Knowing a plan is broken is less useful than knowing the smallest change that
+would fix it. That lives behind its own extra, for the same reason the runner
+does: the judgment kernel must not acquire a solver.
+
+```bash
+pip install "tripverify[repair]"
+tripverify repair plan.json
+```
+
+```
+result: 1 edit, total cost 60 (proven minimal: no cheaper repair exists under these weights)
+
+edits:
+  SHIFT_TIME     Nanputuo Temple [#1]  10:00 -> 11:00   cost 60
+```
+
+Repair is a **minimum weighted correction set**. The hard constraints are the
+plan's feasibility requirements; the soft ones say "keep this as the traveller
+wrote it"; the cheapest soft set you have to break *is* the minimal edit. One
+solve gives the repair, and when no repair exists, the same machinery says
+which requirements cannot hold together:
+
+```
+$ tripverify repair impossible.json
+result: INFEASIBLE -- no set of edits satisfies every requirement. A conflict
+core is printed instead of a repair.
+
+conflict core (1 item): this cannot be met by any set of edits.
+  Proven minimal: every item below is necessary. Changing any one of them
+  removes the conflict.
+  Requirements they cannot all meet (1):
+    - The total cost must stay within the budget of -6.02 CNY
+exit code: 1
+```
+
+Three things it will not do:
+
+- **Invent what it does not know.** An activity with no start time cannot be
+  placed and an unknown price makes a total unknowable. Those are reported in
+  a block you cannot miss, and the result explicitly makes no claim about
+  them. They are this layer's `UNDECIDABLE`.
+- **Call a guess minimal.** `proven_minimal` is true only when the solver
+  proved optimality. A repair found before a timeout is a repair that works,
+  not the smallest one, and it says so.
+- **Replan.** It shifts times, moves days and drops stops. It never renames a
+  stop or adds one — substituting a different POI is a new itinerary, not a
+  repair of yours.
+
+We do **not** claim repair is cheaper than replanning; Nebel and Koehler
+showed that conservative plan modification is as hard as planning, and harder
+in places. The argument for it is *plan stability* (Fox et al., ICAPS-06): you
+asked for your itinerary with the fewest cuts, not for an optimal one.
+
+Start times are quantised to 15 minutes by default. That is measured, not
+assumed: on a 20-activity plan a minute-level grid took 6550 ms and a
+15-minute grid 286 ms, **reaching the identical optimum**. The weights
+(shift 1/minute, change day 120, drop 240) are not measured — they are a guess
+at a human preference, the CLI labels them as such, and any result you publish
+should say which weights produced it.
 
 ## Design rules
 
@@ -166,8 +228,17 @@ came before it.
 ## Status
 
 Early. Implemented and tested: the verdict semantics, the constraint kernel,
-format adapters, the verify CLI, and the batch runner. Not yet: the
-solver-based repair layer, the Xiamen fixture, and the MCP server.
+format adapters, the verify CLI, the batch runner, and the repair layer. Not
+yet: the Xiamen opening-hours fixture, routing providers, and the MCP server.
+
+Until the fixture exists there is no opening-hours checker, which is worth
+stating plainly because we were caught by it ourselves: twelve
+model-generated Xiamen itineraries all verified clean, and three of them put
+an island visit after the last ferry. Nothing in the output hinted that
+opening hours had never been looked at. `verify_all(plan, expected=[...])`
+now reports a constraint you asked for and did not get as `UNDECIDABLE`, so
+the gap is visible rather than silent — but the checker itself is still
+missing.
 
 Issues and PRs welcome — especially disagreements about where a verdict
 boundary should sit. Those are the interesting bugs.
