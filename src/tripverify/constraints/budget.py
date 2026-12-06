@@ -14,6 +14,23 @@ mirror inference is unsound — a known subtotal below the limit proves nothing,
 because the unpriced items may cost anything — so that case stays
 ``UNDECIDABLE`` rather than being flattered into ``SATISFIED``.
 
+That premise is checked here rather than assumed. ``Money.amount`` is
+``Decimal | None`` with no floor, so for a while the sentence above was an
+assertion in a docstring and nothing more: a plan stating ``[1500, None]``
+against a limit of 1200 was reported ``VIOLATED``, which is simply wrong if
+the unpriced item is a −400 refund. Any negative amount now lands in
+``ERROR`` alongside ``NaN`` — present, stated, and not a cost — because with
+one below zero the known subtotal stops bounding anything and the ruling it
+licenses stops being sound. A negative *limit* is ``ERROR`` for the mirror
+reason: no itinerary can spend less than nothing, so ``VIOLATED`` would
+describe the plan when the fault is in the ceiling it was handed.
+
+The premise is deliberately **not** enforced on ``Money`` itself.
+``scaffold-v1`` is frozen, and its schema text never tells a model that costs
+must be non-negative; rejecting −400 at parse time would charge a model with
+``PARSE_FAIL`` for breaking a rule it was never given, which is the kind of
+misattribution this package exists to object to.
+
 Three boundaries are deliberate:
 
 * **Empty itinerary → ``NOT_APPLICABLE``** (Review Focus #1). There is no
@@ -197,12 +214,24 @@ class BudgetTotal(Constraint):
                 f"not in a fact nobody supplied.",
                 source_values={_LIMIT_KEY: str(limit_amount)},
             )
+        if limit_amount < _ZERO:
+            return self._verdict(
+                VerdictState.ERROR,
+                f"The budget is negative ({limit_amount} {limit.currency}), "
+                f"which no budget is. Spending cannot fall below zero, so no "
+                f"itinerary whatsoever could meet such a ceiling, and "
+                f"VIOLATED would describe the plan when the fault is in the "
+                f"ceiling it was handed. The figure is present and malformed, "
+                f"so this is ERROR.",
+                source_values={_LIMIT_KEY: str(limit_amount)},
+            )
+
 
         source_values: dict[str, str] = {}
         known_indices: list[int] = []
         missing_indices: list[int] = []
         foreign: dict[str, str] = {}
-        non_finite: dict[str, str] = {}
+        unusable: dict[str, str] = {}
         known_sum: Decimal = _ZERO
 
         for index, activity in enumerate(plan.activities):
@@ -219,7 +248,13 @@ class BudgetTotal(Constraint):
             source_values[key] = str(amount)
             known_indices.append(index)
             if not amount.is_finite():
-                non_finite[key] = str(amount)
+                unusable[key] = str(amount)
+                continue
+            if amount < _ZERO:
+                # The partial-evidence ruling below is licensed by one
+                # premise: costs do not go down. A stated negative withdraws
+                # it, so the amount is unusable rather than merely surprising.
+                unusable[key] = str(amount)
                 continue
             currency = _currency_of(activity)
             if currency is not None and currency != limit.currency:
@@ -230,16 +265,20 @@ class BudgetTotal(Constraint):
         source_values[_LIMIT_KEY] = f"{limit_amount} {limit.currency}"
 
         # -- ERROR: the data cannot be compared at all ----------------------
-        if non_finite:
+        if unusable:
             return self._verdict(
                 VerdictState.ERROR,
-                "One or more activity costs are not finite numbers "
-                "(NaN/Infinity), so the total is undefined and no sum can be "
-                "compared with the budget: "
-                + ", ".join(f"{k}={v}" for k, v in sorted(non_finite.items()))
-                + ". These amounts were stated, merely not as numbers, so "
-                "this is malformed data (ERROR) rather than absent data "
-                "(UNDECIDABLE).",
+                "One or more activity costs cannot be summed -- either not "
+                "finite (NaN/Infinity), or negative, which no cost is -- so "
+                "no total can be compared with the budget: "
+                + ", ".join(f"{k}={v}" for k, v in sorted(unusable.items()))
+                + ". These amounts were stated, merely not as usable costs, "
+                "so this is malformed data (ERROR) rather than absent data "
+                "(UNDECIDABLE). A negative belongs here rather than in the "
+                "sum because the partial-evidence ruling rests on costs being "
+                "non-negative: with one of them below zero the known subtotal "
+                "stops being a lower bound on the true total, and the "
+                "VIOLATED it licenses stops being sound.",
                 elements=known_indices,
                 source_values=source_values,
             )
@@ -431,12 +470,24 @@ class BudgetConformance(Constraint):
                 f"configuration supplied, not in a fact nobody supplied.",
                 source_values={_LIMIT_KEY: str(limit_amount)},
             )
+        if limit_amount < _ZERO:
+            return self._verdict(
+                VerdictState.ERROR,
+                f"The budget is negative ({limit_amount} {limit.currency}), "
+                f"which no budget is. Spending cannot fall below zero, so no "
+                f"itinerary whatsoever could meet such a ceiling, and "
+                f"VIOLATED would describe the plan when the fault is in the "
+                f"ceiling it was handed. The figure is present and malformed, "
+                f"so this is ERROR.",
+                source_values={_LIMIT_KEY: str(limit_amount)},
+            )
+
 
         source_values: dict[str, str] = {}
         known_indices: list[int] = []
         missing_indices: list[int] = []
         foreign: dict[str, str] = {}
-        non_finite: dict[str, str] = {}
+        unusable: dict[str, str] = {}
         known_sum: Decimal = _ZERO
 
         for index, activity in enumerate(plan.activities):
@@ -453,7 +504,13 @@ class BudgetConformance(Constraint):
             source_values[key] = str(amount)
             known_indices.append(index)
             if not amount.is_finite():
-                non_finite[key] = str(amount)
+                unusable[key] = str(amount)
+                continue
+            if amount < _ZERO:
+                # The partial-evidence ruling below is licensed by one
+                # premise: costs do not go down. A stated negative withdraws
+                # it, so the amount is unusable rather than merely surprising.
+                unusable[key] = str(amount)
                 continue
             currency = _currency_of(activity)
             if currency is not None and currency != limit.currency:
@@ -464,16 +521,20 @@ class BudgetConformance(Constraint):
         source_values[_LIMIT_KEY] = f"{limit_amount} {limit.currency}"
 
         # -- ERROR: the data cannot be compared at all ----------------------
-        if non_finite:
+        if unusable:
             return self._verdict(
                 VerdictState.ERROR,
-                "One or more activity costs are not finite numbers "
-                "(NaN/Infinity), so the total is undefined and no sum can be "
-                "compared with the imposed limit: "
-                + ", ".join(f"{k}={v}" for k, v in sorted(non_finite.items()))
-                + ". These amounts were stated, merely not as numbers, so "
-                "this is malformed data (ERROR) rather than absent data "
-                "(UNDECIDABLE).",
+                "One or more activity costs cannot be summed -- either not "
+                "finite (NaN/Infinity), or negative, which no cost is -- so "
+                "no total can be compared with the imposed limit: "
+                + ", ".join(f"{k}={v}" for k, v in sorted(unusable.items()))
+                + ". These amounts were stated, merely not as usable costs, "
+                "so this is malformed data (ERROR) rather than absent data "
+                "(UNDECIDABLE). A negative belongs here rather than in the "
+                "sum because the partial-evidence ruling rests on costs being "
+                "non-negative: with one of them below zero the known subtotal "
+                "stops being a lower bound on the true total, and the "
+                "VIOLATED it licenses stops being sound.",
                 elements=known_indices,
                 source_values=source_values,
             )

@@ -447,3 +447,65 @@ def test_conformance_runs_cleanly_under_error_isolation() -> None:
         BudgetConformance(Money(amount=Decimal("1200"))), plan, {}
     )
     assert verdict.state is VerdictState.SATISFIED
+
+
+# ---------------------------------------------------------------------------
+# the non-negativity premise
+#
+# Both constraints justify their partial-evidence ruling with one sentence:
+# "costs are non-negative, so the sum of the known costs is a lower bound on
+# the true total". Nothing enforced that. ``Money.amount`` is ``Decimal | None``
+# with no floor, so a plan could state a negative cost and the lower bound
+# silently stopped being one: [1500, unknown] against a limit of 1200 was
+# reported VIOLATED, which is wrong if the unknown item turns out to be -400.
+#
+# The premise is deliberately not moved onto ``Money``. ``scaffold-v1`` is
+# frozen and its schema text never tells a model that costs must be
+# non-negative; rejecting -400 at parse time would charge a model with
+# PARSE_FAIL for breaking a rule it was never given. So the premise belongs
+# here, where a stated-but-unusable amount is already ERROR -- the same bucket
+# as NaN and a mismatched currency, and for the same reason: the plan asserted
+# it, it is present, and it cannot be reasoned about.
+# ---------------------------------------------------------------------------
+
+
+def conform(plan: Plan, limit: str | None) -> VerdictState:
+    constraint = BudgetConformance(None if limit is None else Money(amount=Decimal(limit)))
+    return run_constraint(constraint, plan).state
+
+
+def test_a_negative_activity_cost_is_an_error_in_budget_total() -> None:
+    assert check(plan_of(act("A", "1500"), act("B", "-400"), budget="1200")) is VerdictState.ERROR
+
+
+def test_a_negative_activity_cost_is_an_error_in_budget_conformance() -> None:
+    plan = plan_of(act("A", "1500"), act("B", "-400"), budget=None)
+    v = run_constraint(BudgetConformance(Money(amount=Decimal("1200"))), plan)
+    assert v.state is VerdictState.ERROR
+    assert "-400" in v.evidence.rationale
+
+
+def test_a_negative_cost_is_not_undecidable() -> None:
+    # The amount was stated. Filing it under UNDECIDABLE would drop it from the
+    # scoped denominator and hide malformed data behind a legitimate state.
+    plan = plan_of(act("A", "-1"), budget=None)
+    assert conform(plan, "1200") is not VerdictState.UNDECIDABLE
+
+
+def test_a_negative_limit_is_an_error() -> None:
+    assert conform(plan_of(act("A", "10"), budget=None), "-100") is VerdictState.ERROR
+
+
+def test_a_negative_declared_budget_is_an_error_in_budget_total() -> None:
+    assert check(plan_of(act("A", "10"), budget="-100")) is VerdictState.ERROR
+
+
+def test_zero_remains_a_good_cost_and_a_good_limit() -> None:
+    # The guard must not catch zero. Free admission is knowledge, and "this
+    # trip must cost nothing" is a real requirement.
+    assert conform(plan_of(act("A", "0"), act("B", "0"), budget=None), "0") is VerdictState.SATISFIED
+
+
+def test_the_lower_bound_ruling_still_holds_when_every_amount_is_non_negative() -> None:
+    # The guard must not weaken the sound inference it exists to protect.
+    assert conform(plan_of(act("A", "1500"), act("B", None), budget=None), "1200") is VerdictState.VIOLATED
