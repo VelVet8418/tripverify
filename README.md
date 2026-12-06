@@ -1,5 +1,7 @@
 # tripverify
 
+**English** | [简体中文](README.zh-CN.md)
+
 **Travel itinerary constraint checking with an honest verdict space.**
 
 When a checker cannot tell whether a constraint holds, it says so. It does not
@@ -60,6 +62,46 @@ Every other itinerary checker we are aware of has to pick *pass* or *fail* for
 those last two. Both choices are wrong, and each is wrong in a way that
 corrupts whatever you measure with it.
 
+## Feature index
+
+| Capability | CLI | Python entry point | Module |
+|---|---|---|---|
+| Verify one plan, report verdicts and all three conventions | `tripverify verify PLAN.json` | `verify_all(plan, providers, constraints, expected)` | `tripverify.constraints.base` |
+| Five-state verdicts and the evidence tuple | — | `VerdictState`, `Verdict`, `Evidence`, `Report` | `tripverify.verdict` |
+| Three-convention aggregation, decidability and error rates | (always printed by `verify`) | `aggregate(report)` | `tripverify.aggregate` |
+| Per-checker fault isolation into `ERROR` | — | `run_constraint(constraint, plan, providers)` | `tripverify.constraints.base` |
+| Constraint discovery via entry points (cached) | `--constraints a,b` | `registry()`, `default_constraints()`, `clear_registry_cache()` | `tripverify.constraints.base` |
+| Input format conversion, with unmapped fields listed | `--adapter auto\|canonical\|chinatravel\|travelplanner` | `ADAPTERS`, `get_adapter(name)` — foreign formats only; `auto` and `canonical` are resolved by the CLI and are not keys | `tripverify.adapters` |
+| External facts, and the one legal route to `UNDECIDABLE` | — | `Provider`, `ProviderValue`, `NoData` | `tripverify.providers` |
+| Ruleset hash over five components | `--fixture-id`, `--osm-extract`, `--osrm-params` | `ruleset_sha256(...)`, `HASH_FIELD_ORDER` | `tripverify.hashing` |
+| Batch generation into a resumable ledger | `tripverify run TASKS.jsonl --models M.json --ledger OUT.jsonl` | `run_batch(...)` | `tripverify.runner.driver` |
+| Frozen prompt protocol and idempotency key | — | `SCAFFOLD_VERSION`, `render_prompt`, `cache_key` | `tripverify.runner.scaffold` |
+| Minimum-edit repair, or the conflict core when none exists | `tripverify repair PLAN.json` | `repair(plan, weights, max_seconds, seed)` | `tripverify.repair.solve` |
+| What each edit costs | `--weights W.json` | `EditWeights` | `tripverify.repair.weights` |
+
+Constraints registered in the `tripverify.constraints` entry point group:
+
+| `constraint_id` | What it judges | Module |
+|---|---|---|
+| `budget_total` | Total declared spending against the declared budget, with a lower-bound ruling from partial prices | `tripverify.constraints.budget` |
+| `temporal_consistency` | Per-activity window validity (including bounded cross-midnight) and pairwise overlap on a trip-relative minute axis | `tripverify.constraints.temporal` |
+| `transit_feasibility` | Travel time for each adjacent leg against the idle time left, from the `routing` provider only | `tripverify.constraints.transit` |
+| `logical_consistency` | Bilocation: two activities claiming the identical interval on the same day | `tripverify.constraints.structural` |
+| `required_poi` | Literal presence of explicitly named POIs; takes a `names` argument, so it is not instantiable from a bare entry point and must be passed to `verify_all` | `tripverify.constraints.structural` |
+
+Optional extras, and what each pulls in:
+
+| Extra | Install | Pulls in | For |
+|---|---|---|---|
+| `runner` | `pip install "tripverify[runner]"` | `httpx>=0.27` | `tripverify run`, i.e. `tripverify.runner` |
+| `repair` | `pip install "tripverify[repair]"` | `ortools>=9.15` | `tripverify repair`, i.e. `tripverify.repair` |
+| `dev` | `pip install "tripverify[dev]"` | `pytest`, `pytest-asyncio`, `hypothesis`, `mypy`, plus `httpx` and `ortools` | running the test suite and the type check |
+
+The base install depends on `pydantic` alone. `httpx` and `ortools` are kept
+out of it deliberately: "the judgment kernel calls no language model and
+touches no network" is a load-bearing claim, and a test enforces it
+mechanically.
+
 ## Why that matters
 
 A checker that treats missing data as **pass** rewards saying less. The authors
@@ -87,6 +129,41 @@ The fix is not better defaults. It is admitting that a boolean has no room for
 | `NOT_APPLICABLE` | The constraint does not apply to this plan |
 | `ERROR` | The checker itself failed |
 
+How one constraint arrives at one of them:
+
+```mermaid
+flowchart TD
+    CHK["Constraint.check(plan, providers)"]
+    CHK --> RAISE{"raised, or returned<br/>a non-Verdict?"}
+    RAISE -->|yes| ERR["ERROR"]
+    RAISE -->|no| APPLY{"applies to<br/>this plan?"}
+    APPLY -->|no| NA["NOT_APPLICABLE"]
+    APPLY -->|yes| MAL{"data stated but<br/>malformed?"}
+    MAL -->|yes| ERR
+    MAL -->|no| DATA{"every needed<br/>fact available?"}
+    DATA -->|no| BOUND{"partial evidence<br/>already decisive?"}
+    BOUND -->|yes| VIO["VIOLATED"]
+    BOUND -->|no| UND["UNDECIDABLE"]
+    DATA -->|yes| HOLD{"property<br/>holds?"}
+    HOLD -->|yes| SAT["SATISFIED"]
+    HOLD -->|no| VIO
+```
+
+Two branches in that diagram are the ones worth arguing about.
+
+**"Data stated but malformed" is `ERROR`, not `UNDECIDABLE`.** A budget of
+`NaN`, or costs in a currency the budget is not denominated in, are not facts
+nobody supplied — the plan asserted them, and they cannot be compared. Parking
+that in `UNDECIDABLE` would let the scoped convention drop it from the
+denominator entirely.
+
+**"Partial evidence already decisive" is why `VIOLATED` outranks
+`UNDECIDABLE`.** Costs are non-negative, so the sum of the *known* prices is a
+lower bound on the true total: once that bound alone exceeds the limit, no
+price for the unpriced items brings the plan back under budget. The mirror
+inference is unsound — a known subtotal under the limit proves nothing — so
+that case stays `UNDECIDABLE` instead of being flattered into `SATISFIED`.
+
 `ERROR` is deliberately separate from `UNDECIDABLE`. "The world has no opening
 hours for this museum" and "my parser crashed" are different problems with
 different owners, and collapsing them hides bugs inside what looks like a data
@@ -103,6 +180,30 @@ scoped            1.0000   (UNDECIDABLE excluded from denominator)
 
 If a leaderboard reports one number without saying which convention it used,
 that number is not comparable to anything.
+
+## The pipeline
+
+```mermaid
+flowchart TD
+    IN["plan.json<br/>canonical / ChinaTravel / TravelPlanner"]
+    IN --> AD["tripverify.adapters<br/>format sniffed, unmapped fields listed"]
+    AD --> PLAN["tripverify.models.Plan"]
+    PLAN --> VA["constraints.base.verify_all<br/>one run_constraint per checker"]
+    REG["entry points<br/>tripverify.constraints"] --> VA
+    PROV["tripverify.providers<br/>NoData is the only route to UNDECIDABLE"] --> VA
+    VA --> V["verdict.Verdict list<br/>state + Evidence"]
+    V --> REP["verdict.Report<br/>semantics_version, ruleset_sha256"]
+    REP --> AGG["aggregate.aggregate"]
+    AGG --> S["strict<br/>UNDECIDABLE = failure"]
+    AGG --> L["lenient<br/>UNDECIDABLE = pass"]
+    AGG --> C["scoped<br/>UNDECIDABLE off the denominator"]
+```
+
+`NOT_APPLICABLE` never enters any denominator, and `ERROR` enters neither the
+numerator nor the denominator of any pass rate — it is surfaced separately as
+`error_rate`, which gates `run_valid` at 1%. When a denominator is empty the
+rate is `NaN`, never `0.0`: reporting "nothing was decidable" as "everything
+failed" is the exact defect this library exists to avoid.
 
 ## Command line
 
@@ -143,6 +244,37 @@ several days, and the two ways that goes wrong are both silent:
   counted it. Rates attributed to a model exclude it; a separate
   `transport_fail_rate` reports the run's own health.
 
+How one generation lands in one of the four, and where each one counts:
+
+```mermaid
+flowchart TD
+    REQ["one generation<br/>(task, model, k)"]
+    REQ --> T{"usable answer<br/>from the gateway?"}
+    T -->|no| TF["TRANSPORT_FAIL"]
+    T -->|yes| P{"a JSON plan object<br/>could be extracted?"}
+    P -->|yes| OK["OK"]
+    P -->|no| R{"reads as<br/>a refusal?"}
+    R -->|yes| RF["REFUSED"]
+    R -->|no| PF["PARSE_FAIL"]
+    OK --> DEN["COUNTED_IN_DENOMINATOR<br/>holds OK and nothing else"]
+    OK --> MA["MODEL_ATTRIBUTABLE<br/>OK, PARSE_FAIL, REFUSED"]
+    PF --> MA
+    RF --> MA
+    TF --> HLT["transport_fail_rate<br/>denominator is every record;<br/>retried on resume"]
+```
+
+Extraction is attempted before the refusal check, deliberately: a valid plan
+whose text happens to contain "I cannot visit the temple on Monday" is `OK`,
+and checking refusal phrases first would misclassify it.
+
+`COUNTED_IN_DENOMINATOR` holds `OK` alone, so a model that failed to emit a
+plan is never scored as a plan that violated constraints. `MODEL_ATTRIBUTABLE`
+holds the other three minus `TRANSPORT_FAIL`, which is what keeps harness
+trouble out of `parse_fail_rate` and `refusal_rate`. A ledger is append-only,
+so a generation that hit a 503 and succeeded on the next resume leaves two
+records; `TRANSPORT_FAIL` is superseded by anything, and nothing else is ever
+superseded.
+
 The prompt protocol is frozen as `scaffold-v1` — single turn, no tools, forced
 JSON, temperature 0.7, one parse retry, 8192 output tokens, extended thinking
 off — and shipped with the package. Changing any of it ships as `scaffold-v2`
@@ -167,6 +299,19 @@ edits:
   SHIFT_TIME     Nanputuo Temple [#1]  10:00 -> 11:00   cost 60
 ```
 
+```mermaid
+flowchart TD
+    PL["Plan"] --> BLD["repair.model.build<br/>requirements and keeps,<br/>each behind an assumption literal"]
+    PL --> EXC["repair.edits.Exclusion<br/>unknown start / end / cost:<br/>left out of the model, reported"]
+    W["repair.weights.EditWeights<br/>shift 1/min, day 120, drop 240,<br/>15-minute grid"] --> BLD
+    BLD --> SLV["repair.solve.repair<br/>CP-SAT, requirements assumed,<br/>keeps left free"]
+    SLV --> F{"feasible?"}
+    F -->|yes| MCS["minimum weighted correction set<br/>SHIFT_TIME / CHANGE_DAY / DROP_ACTIVITY"]
+    MCS --> RES["RepairResult.repaired_plan<br/>proven_minimal only if status was OPTIMAL"]
+    F -->|no| CORE["repair.core.extract_conflict<br/>conflict core, shrunk by deletion"]
+    RES --> RT["round trip, held by the test suite:<br/>verify_all on the repaired plan returns<br/>no VIOLATED for a modelled constraint"]
+```
+
 Repair is a **minimum weighted correction set**. The hard constraints are the
 plan's feasibility requirements; the soft ones say "keep this as the traveller
 wrote it"; the cheapest soft set you have to break *is* the minimal edit. One
@@ -185,6 +330,12 @@ conflict core (1 item): this cannot be met by any set of edits.
     - The total cost must stay within the budget of -6.02 CNY
 exit code: 1
 ```
+
+The solver never reads a verdict: `repair.model` restates
+`temporal_consistency` and `budget_total` as CP-SAT expressions, so the two
+statements of each rule are independent and nothing but the round-trip tests
+holds them together. The checker is the specification — when a round trip
+fails, the CP-SAT side is what changes.
 
 Three things it will not do:
 
