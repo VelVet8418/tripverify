@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.1 — 2026-12-06
+
+### Fixed
+
+- **The package told callers the wrong version.** `__init__.py` hard-coded
+  `__version__ = "0.1.0"` while `pyproject.toml` said `0.2.0`, so the
+  published 0.2.0 reported itself as 0.1.0 to every library caller, while
+  `tripverify --version` — which already read installed metadata — said
+  0.2.0. One package, two answers.
+
+  Not cosmetic: `ruleset_sha256` takes a `code_version` component precisely
+  so a result can be traced to the code that produced it, and the README
+  asks anyone reporting results to record the version. `__version__` is now
+  derived from package metadata, and a test forbids a release-shaped literal
+  from coming back.
+
+  Found by installing the published wheel into a clean environment and
+  asking it what it was — the same check that caught `--version` being
+  unreachable before 0.1.0.
+
 ## 0.2.0 — 2026-12-06
 
 Two layers on top of the verdict kernel, each behind its own extra so that
