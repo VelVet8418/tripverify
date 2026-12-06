@@ -45,12 +45,18 @@ Issues = "https://github.com/VelVet8418/tripverify/issues"
 runner = [
     "httpx>=0.27",
 ]
+# The CP-SAT solver, for the repair layer only. Same rule as httpx above: the
+# judgment kernel must stay free of it, and a test enforces that mechanically.
+repair = [
+    "ortools>=9.15",
+]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
     "hypothesis>=6.100",
     "mypy>=1.10",
     "httpx>=0.27",
+    "ortools>=9.15",
 ]
 
 [project.scripts]
