@@ -147,6 +147,18 @@ class RepairResult(BaseModel):
     solve_seconds: float = Field(ge=0.0)
     status: str = Field(min_length=1, description="Raw solver status name.")
 
+    solver_version: str = Field(
+        min_length=1,
+        description=(
+            "Version of the solver that produced this result. Two OR-Tools "
+            "builds can return different equal-cost repairs for one plan, and "
+            "the cost alone does not say which; a result without its solver "
+            "version is not reproducible. Note that `ruleset_sha256` does NOT "
+            "yet include this, which is the same omission D20 fixed for OSM "
+            "extracts -- see the design doc's pending items."
+        ),
+    )
+
     @model_validator(mode="after")
     def _honest_states_only(self) -> Self:
         if self.feasible:

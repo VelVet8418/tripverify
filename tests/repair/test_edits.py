@@ -38,6 +38,7 @@ def _result(**overrides: Any) -> RepairResult:
         "weights": EditWeights(),
         "solve_seconds": 0.01,
         "status": "OPTIMAL",
+        "solver_version": "9.15.6755",
     }
     fields.update(overrides)
     return RepairResult(**fields)
@@ -257,3 +258,31 @@ def test_result_round_trips_through_json() -> None:
     assert RepairResult.model_validate_json(r.model_dump_json()) == r
     f = _infeasible()
     assert RepairResult.model_validate_json(f.model_dump_json()) == f
+
+
+def test_a_result_must_name_the_solver_that_produced_it() -> None:
+    """Two OR-Tools builds can return different equal-cost repairs.
+
+    The cost does not identify which repair came back, so a result without
+    its solver version cannot be reproduced. This is the same omission D20
+    fixed for OSM extracts and OSRM parameters: a component that changes the
+    answer, missing from what is supposed to pin the answer.
+    """
+    fields = {
+        "feasible": True,
+        "proven_minimal": True,
+        "edits": [],
+        "total_cost": 0,
+        "repaired_plan": _plan(),
+        "weights": EditWeights(),
+        "solve_seconds": 0.01,
+        "status": "OPTIMAL",
+    }
+    with pytest.raises(ValidationError):
+        RepairResult(**fields)
+
+
+def test_an_empty_solver_version_is_rejected() -> None:
+    # "" would satisfy a naive presence check while recording nothing.
+    with pytest.raises(ValidationError):
+        _result(solver_version="")
