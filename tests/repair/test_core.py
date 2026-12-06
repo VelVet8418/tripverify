@@ -210,6 +210,38 @@ def test_the_core_is_real_when_the_conflict_is_between_budget_and_time() -> None
     _assert_minimal(rm, conflict.indices)
 
 
+def _negative_budget_plan(*activities: Activity) -> Plan:
+    # Found by property-testing the model over ``any_plan``: a negative budget
+    # is generated routinely, and the kernel calls it VIOLATED ("total 0 CNY,
+    # exceeding the budget of -6.02 CNY"). Spending cannot be negative, so no
+    # drop, shift or day change can help.
+    return _plan(
+        *(activities or (_act("Mystery Stop", None, None),)),
+        days=2,
+        budget=_cny("-6.02"),
+    )
+
+
+def test_a_negative_budget_is_explained_by_that_one_requirement() -> None:
+    rm = build(_negative_budget_plan(), EditWeights())
+    conflict = extract_conflict(rm)
+    assert len(conflict.labels) == 1, "one constraint against the floor, nothing else"
+    assert "budget" in conflict.labels[0] and "-6.02" in conflict.labels[0]
+    assert conflict.proven_minimal
+    _assert_minimal(rm, conflict.indices)
+
+
+def test_a_negative_budget_with_modelled_activities_still_blames_only_the_budget() -> None:
+    # Dropping every stop empties the total to 0, which is still above -6.02,
+    # so the keeps are not part of the reason: the core must not blame them.
+    plan = _negative_budget_plan(
+        _act("Gulangyu Islet", "09:00", "11:00"),
+        _act("Nanputuo Temple", "11:00", "12:30"),
+    )
+    core = extract_core(build(plan, EditWeights()))
+    assert len(core) == 1 and "budget" in core[0]
+
+
 def test_a_feasible_model_has_no_core() -> None:
     assert extract_core(build(_feasible_plan(), EditWeights())) == []
 
