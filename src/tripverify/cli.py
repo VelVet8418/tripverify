@@ -11,6 +11,9 @@ Usage
     tripverify run TASKS.jsonl --models MODELS.json --ledger OUT.jsonl
                                [-k 3] [--concurrency 10] [--force-unlock]
                                [--dry-run] [--format text|json]
+    tripverify repair PLAN.json [--format text|json] [--max-seconds 10]
+                                [--seed 0] [--weights W.json] [--explain-only]
+                                [--adapter canonical|chinatravel|travelplanner]
 
 ``verify`` reads one itinerary, runs the registered constraint checkers against it with
 **no providers and no network** (pure-kernel mode: every fact a checker would
@@ -63,6 +66,16 @@ or the ``runner`` extra not installed).
 
 ``run`` imports :mod:`tripverify.runner` lazily, inside its handler, so
 ``verify`` keeps working when the ``runner`` extra is not installed.
+
+``repair`` reuses the numbers once more (see :func:`_run_repair`): ``0`` a repair
+that is proven minimal, or a plan that needed none; ``1`` no edit set can fix
+the plan, and a conflict core is printed instead of a repair; ``2`` the run
+itself proves nothing -- the solver stopped at its time limit, so the repair is
+not proven minimal, or nothing was decided at all; ``64`` bad usage, including
+the ``repair`` extra not being installed; and ``70`` (``EX_SOFTWARE``) an
+internal error in the repair model, which is never the user's input and so
+never one of the numbers above. Like ``run``, ``repair`` imports its solver
+lazily, inside its handler.
 """
 
 from __future__ import annotations
@@ -75,6 +88,7 @@ import os
 import re
 import sys
 from collections.abc import Sequence
+from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, NoReturn
@@ -89,8 +103,13 @@ from tripverify.models import Plan
 from tripverify.verdict import SEMANTICS_VERSION, Report, VerdictState
 
 if TYPE_CHECKING:
-    # Typing only. Importing these at runtime would pull ``httpx`` into every
-    # ``tripverify verify`` invocation; see :func:`_require_runner`.
+    # Typing only. Importing these at runtime would pull ``httpx`` (runner) or
+    # ``ortools`` (repair) into every ``tripverify verify`` invocation; see
+    # :func:`_require_runner` and :func:`_require_repair`.
+    from tripverify.repair.core import Conflict
+    from tripverify.repair.edits import Exclusion, RepairResult
+    from tripverify.repair.model import RepairModel
+    from tripverify.repair.weights import EditWeights
     from tripverify.runner.clients import ModelSpec
     from tripverify.runner.driver import RunConfig, RunStats, _Item
     from tripverify.runner.ledger import Ledger
@@ -99,6 +118,7 @@ if TYPE_CHECKING:
     from tripverify.runner.summary import RunSummary
 
 __all__ = [
+    "EXIT_INTERNAL",
     "EXIT_OK",
     "EXIT_RUN_INVALID",
     "EXIT_USAGE",
@@ -115,6 +135,11 @@ EXIT_VIOLATION: Final[int] = 1
 EXIT_RUN_INVALID: Final[int] = 2
 #: Usage error (``EX_USAGE``), kept distinct from :data:`EXIT_RUN_INVALID`.
 EXIT_USAGE: Final[int] = 64
+#: A defect in tripverify itself (``EX_SOFTWARE``). Kept apart from every other
+#: code on purpose: an uncaught Python exception exits ``1``, which ``repair``
+#: uses for "this plan cannot be fixed", and "infeasible" must never be
+#: confusable with "we are broken".
+EXIT_INTERNAL: Final[int] = 70
 
 #: ``--adapter`` choices. ``auto`` sniffs the document shape.
 _ADAPTER_CHOICES: Final[tuple[str, ...]] = (
@@ -298,6 +323,78 @@ def build_parser() -> argparse.ArgumentParser:
         default="text",
         dest="output_format",
         help="output format (default: text)",
+    )
+
+    repair = subcommands.add_parser(
+        "repair",
+        help="find the cheapest edits that make a plan verify, or say why none can",
+        description=(
+            "Find the smallest set of edits (shift a time, change a day, drop "
+            "a stop) that makes a plan satisfy the time and budget "
+            "requirements. If no edit set can, print the conflict core -- the "
+            "requirements that cannot hold together -- instead. Activities "
+            "whose start, end or price is unknown cannot be considered; they "
+            "are listed, never guessed at. The prices of the edits are a "
+            "modelling choice and are always printed. Requires the repair "
+            'extra: pip install "tripverify[repair]".'
+        ),
+        epilog=(
+            "exit codes:\n"
+            "  0   repaired (proven minimal), or the plan needed no edits\n"
+            "  1   no set of edits can fix the plan; a conflict core is "
+            "printed instead\n"
+            "  2   the solver stopped at its time limit: the repair is not "
+            "proven minimal,\n"
+            "      or nothing was decided\n"
+            "  64  usage error: unreadable plan or weights file, bad "
+            "arguments, or the\n"
+            "      repair extra is not installed\n"
+            "  70  internal error in the repair model (not your input)\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    repair.add_argument("plan", metavar="PLAN.json", help="path to the plan file")
+    repair.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        dest="output_format",
+        help="output format (default: text)",
+    )
+    repair.add_argument(
+        "--adapter",
+        choices=_ADAPTER_CHOICES,
+        default="auto",
+        help="input plan format (default: auto-detect)",
+    )
+    repair.add_argument(
+        "--max-seconds",
+        type=float,
+        default=10.0,
+        metavar="S",
+        help="time limit for each solve (the repair, and separately the "
+        "conflict explanation); default: 10",
+    )
+    repair.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        help="solver random seed, recorded in the output (default: 0)",
+    )
+    repair.add_argument(
+        "--weights",
+        metavar="W.json",
+        default=None,
+        help="JSON object overriding what each edit costs: shift_per_minute, "
+        "change_day, drop_activity, grid_minutes. The defaults are a "
+        "modelling choice, not a measurement",
+    )
+    repair.add_argument(
+        "--explain-only",
+        action="store_true",
+        help="skip the repair; print only the conflict core, i.e. why the "
+        "stops cannot all stay, for when you want to know what is wrong "
+        "rather than what to change",
     )
     return parser
 
@@ -1002,6 +1099,522 @@ def _run_run(args: argparse.Namespace) -> int:
     return code
 
 
+# ---------------------------------------------------------------------------
+# repair command
+# ---------------------------------------------------------------------------
+
+_REPAIR_EXTRA_HINT: Final[str] = 'pip install "tripverify[repair]"'
+
+
+@dataclass(frozen=True)
+class _CoreView:
+    """A conflict core, arranged so that the shape of the conflict is visible.
+
+    A core is a flat list of sentences and, read as one, is complete but not
+    an explanation: three ten-hour stops on one day yield six lines, three
+    "must stay" and three "must not overlap", which hide that the problem is
+    simply "these three do not fit in a day". So the literals are split by
+    kind. ``stops`` are the activities the core says would have to stay, each
+    with the day and window that make the clash visible; ``requirements`` are
+    the rules they cannot all meet. Both keep the model's own order, which is
+    plan order, with the budget rule last.
+    """
+
+    proven_minimal: bool
+    stops: list[dict[str, Any]]
+    requirements: list[str]
+    labels: list[str]
+
+
+@dataclass(frozen=True)
+class _RepairReport:
+    """Everything ``repair`` prints, text or JSON, in one place."""
+
+    plan_id: str
+    adapter: str
+    lost: list[str]
+    weights: EditWeights
+    weights_source: str | None
+    seed: int
+    max_seconds: float
+    explain_only: bool
+    solver_version: str
+    #: CLEAN, REPAIRED, INFEASIBLE, CONFLICT, NO_CONFLICT or UNDECIDED.
+    state: str
+    exclusions: list[Exclusion]
+    result: RepairResult | None
+    conflict: _CoreView | None
+    #: Why a conflict core is absent when one was expected, in a sentence.
+    note: str | None
+    code: int
+
+
+class _InternalError(Exception):
+    """A defect in tripverify's repair model; never caused by the user's input."""
+
+
+def _require_repair() -> None:
+    """Import the solver, or fail naming the extra that provides it.
+
+    Inside the handler and never at module top level: ``ortools`` is a quarter
+    of a gigabyte that ``tripverify verify`` must not need. Only a missing
+    *solver* is reported as a missing extra; any other ``ImportError`` is a
+    defect here and is allowed to surface as one.
+    """
+    try:
+        from tripverify.repair import core, model, solve  # noqa: F401
+    except ImportError as exc:
+        if exc.name is None or exc.name.split(".")[0] != "ortools":
+            raise
+        raise _UsageError(
+            "the 'repair' command needs the optional solver dependency "
+            f"({exc.name!r} cannot be imported); install it with: "
+            f"{_REPAIR_EXTRA_HINT}"
+        ) from None
+
+
+def _load_weights(path_text: str | None) -> tuple[EditWeights, str | None]:
+    """``(weights, source_path)``; ``source_path`` is ``None`` for the defaults."""
+    from tripverify.repair.weights import EditWeights
+
+    if path_text is None:
+        return EditWeights(), None
+    try:
+        raw = json.loads(_read_text(path_text, "weights file"))
+    except json.JSONDecodeError as exc:
+        raise _UsageError(
+            f"weights file {path_text!r} is not valid JSON: {exc}"
+        ) from exc
+    if not isinstance(raw, dict):
+        raise _UsageError(
+            f"weights file {path_text!r} must hold a JSON object such as "
+            '{"drop_activity": 300}, got ' + type(raw).__name__
+        )
+    try:
+        return EditWeights.model_validate(raw), path_text
+    except ValidationError as exc:
+        # An unknown key is an error, not a quiet fall-back to the default:
+        # a misspelt weight would otherwise change nothing and say nothing.
+        raise _UsageError(
+            f"weights file {path_text!r}: {_describe_validation(exc)}"
+        ) from None
+
+
+def _hhmm(value: Any) -> str | None:
+    return None if value is None else f"{value.hour:02d}:{value.minute:02d}"
+
+
+def _hours(minutes: int) -> str:
+    return f"{minutes // 60}h{minutes % 60:02d}"
+
+
+def _core_view(conflict: Conflict, rm: RepairModel, plan: Plan) -> _CoreView:
+    keep_position = {lit.index: k for k, lit in enumerate(rm.keeps)}
+    stops: list[dict[str, Any]] = []
+    requirements: list[str] = []
+    for index, label in zip(conflict.indices, conflict.labels, strict=True):
+        k = keep_position.get(index)
+        if k is None:
+            requirements.append(label)
+            continue
+        activity_index = rm.activity_indices[k]
+        activity = plan.activities[activity_index]
+        stops.append(
+            {
+                "activity_index": activity_index,
+                "poi_name": activity.poi_name,
+                "day": activity.day,
+                "start": _hhmm(activity.start),
+                "end": _hhmm(activity.end),
+                "duration_minutes": rm.durations[k],
+            }
+        )
+    return _CoreView(
+        proven_minimal=conflict.proven_minimal,
+        stops=stops,
+        requirements=requirements,
+        labels=list(conflict.labels),
+    )
+
+
+def _explain(
+    plan: Plan, weights: EditWeights, seed: int, seconds: float
+) -> tuple[_CoreView | None, list[Exclusion], str | None]:
+    """The conflict core, the model's exclusions, and a note if undecided.
+
+    ``(None, exclusions, None)`` means the model is satisfiable with every stop
+    kept: there is nothing to explain. ``(None, exclusions, note)`` means the
+    search ran out of time, which is a different statement and is never
+    flattened into the first. ``EmptyCoreError`` is deliberately *not* caught
+    here; see :func:`_run_repair`.
+    """
+    from tripverify.repair import core
+    from tripverify.repair.model import build
+
+    rm = build(plan, weights)
+    try:
+        # Looked up on the module, at call time. Each of the two phases of the
+        # explanation (decide, then shrink) gets the whole budget.
+        conflict = core.extract_conflict(rm, seed, seconds, shrink_seconds=seconds)
+    except core.CoreSearchTimeout as exc:
+        return None, rm.exclusions, str(exc)
+    if not conflict.labels:
+        return None, rm.exclusions, None
+    return _core_view(conflict, rm, plan), rm.exclusions, None
+
+
+def _assemble_repair(args: argparse.Namespace) -> _RepairReport:
+    from tripverify.repair import solve
+    from tripverify.repair.edits import RepairResult
+
+    raw = _read_raw(args.plan)
+    plan, adapter, lost = _load_plan(raw, args.adapter)
+    weights, source = _load_weights(args.weights)
+    seconds: float = args.max_seconds
+    seed: int = args.seed
+    common: dict[str, Any] = {
+        "plan_id": Path(args.plan).stem,
+        "adapter": adapter,
+        "lost": lost,
+        "weights": weights,
+        "weights_source": source,
+        "seed": seed,
+        "max_seconds": seconds,
+        "explain_only": args.explain_only,
+        "solver_version": version("ortools"),
+    }
+
+    if args.explain_only:
+        view, exclusions, note = _explain(plan, weights, seed, seconds)
+        if note is not None:
+            state, code = "UNDECIDED", EXIT_RUN_INVALID
+            note = f"feasibility was not decided: {note}"
+        elif view is None:
+            state, code = "NO_CONFLICT", EXIT_OK
+        else:
+            # A core that is not proven minimal is still a proven conflict, so
+            # this stays a finding (1). Only the explanation is loose.
+            state, code = "CONFLICT", EXIT_VIOLATION
+        return _RepairReport(
+            **common,
+            state=state,
+            exclusions=exclusions,
+            result=None,
+            conflict=view,
+            note=note,
+            code=code,
+        )
+
+    result = solve.repair(plan, weights, max_seconds=seconds, seed=seed)
+    if result.feasible:
+        # Exit 2 when the cost was not proven optimal: the repair works, but
+        # "the smallest" was not shown and must not read as a clean success.
+        return _RepairReport(
+            **common,
+            state="REPAIRED" if result.edits else "CLEAN",
+            exclusions=result.exclusions,
+            result=result,
+            conflict=None,
+            note=None,
+            code=EXIT_OK if result.proven_minimal else EXIT_RUN_INVALID,
+        )
+    if result.status != "INFEASIBLE":
+        # Out of time with nothing found: neither a repair nor a proof.
+        return _RepairReport(
+            **common,
+            state="UNDECIDED",
+            exclusions=result.exclusions,
+            result=result,
+            conflict=None,
+            note=None,
+            code=EXIT_RUN_INVALID,
+        )
+
+    view, _, note = _explain(plan, weights, seed, seconds)
+    if view is None and note is None:
+        # The repair solve proved infeasibility under *fewer* assumptions than
+        # the explanation uses, so the explanation cannot be satisfiable.
+        raise _InternalError(
+            "the repair solve proved the plan infeasible but the explanation "
+            "solve found it satisfiable with every stop kept; the two models "
+            "disagree, which is a defect in tripverify"
+        )
+    if view is not None:
+        result = RepairResult.model_validate(
+            {
+                **result.model_dump(),
+                "conflict_core": view.labels,
+                "conflict_proven_minimal": view.proven_minimal,
+            }
+        )
+    elif note is not None:
+        # Infeasibility is proven; only the explanation ran out of time, and
+        # the report says so in place of the core rather than omitting it.
+        note = f"explanation unavailable: {note}"
+    return _RepairReport(
+        **common,
+        state="INFEASIBLE",
+        exclusions=result.exclusions,
+        result=result,
+        conflict=view,
+        note=note,
+        code=EXIT_VIOLATION,
+    )
+
+
+def _conflict_payload(view: _CoreView | None) -> dict[str, Any] | None:
+    if view is None:
+        return None
+    return {
+        "proven_minimal": view.proven_minimal,
+        "stops": view.stops,
+        "requirements": view.requirements,
+        "labels": view.labels,
+    }
+
+
+def _repair_payload(r: _RepairReport) -> dict[str, Any]:
+    return {
+        "plan_id": r.plan_id,
+        "adapter": r.adapter,
+        "lost_fields": r.lost,
+        "explain_only": r.explain_only,
+        "state": r.state,
+        "note": r.note,
+        "seed": r.seed,
+        "max_seconds": r.max_seconds,
+        "solver": "ortools",
+        "solver_version": r.solver_version,
+        "weights": r.weights.model_dump(mode="json"),
+        "weights_source": r.weights_source,
+        "exclusions": [e.model_dump(mode="json") for e in r.exclusions],
+        "result": r.result.model_dump(mode="json") if r.result is not None else None,
+        "conflict": _conflict_payload(r.conflict),
+        "exit_code": r.code,
+    }
+
+
+def _exclusion_lines(exclusions: Sequence[Exclusion]) -> list[str]:
+    """The block that must not be scrolled past.
+
+    An activity the solver could not consider is the repair layer's
+    ``UNDECIDABLE``. It is stated before any edit, because a tidy repair that
+    does not mention what it never examined is the failure this project
+    exists to object to.
+    """
+    if not exclusions:
+        return ["could not be considered: none"]
+    activities = len({e.activity_index for e in exclusions})
+    lines = [
+        "!" * 72,
+        f"WARNING -- could not be considered: {len(exclusions)} unknown "
+        f"input(s) on {activities} activit{'y' if activities == 1 else 'ies'}",
+        "  The solver left these out. This result makes no claim about them; "
+        "they are never",
+        "  modified, and nothing was assumed in their place.",
+    ]
+    for e in exclusions:
+        lines.append(f"  [#{e.activity_index}] {e.poi_name}  ({e.field} unknown)")
+        lines.append(f"      {e.reason}")
+    lines.append("!" * 72)
+    return lines
+
+
+def _core_lines(view: _CoreView) -> list[str]:
+    total = len(view.labels)
+    lines = [
+        f"conflict core ({total} item{'' if total == 1 else 's'}): "
+        + (
+            "this cannot be met by any set of edits."
+            if total == 1
+            else "these cannot all hold together."
+        )
+    ]
+    if view.proven_minimal:
+        lines.append(
+            "  Proven minimal: every item below is necessary. Changing any "
+            "one of them removes the conflict."
+        )
+    else:
+        lines.append(
+            "  NOT PROVEN MINIMAL: the search for a smaller core ran out of "
+            "time. This is a real"
+        )
+        lines.append(
+            "  conflict, but some items below may be unnecessary. Raise "
+            "--max-seconds to tighten it."
+        )
+        lines.append("  Every way out still changes at least one of them.")
+    if view.stops:
+        lines.append(f"  Stops that would all have to stay ({len(view.stops)}):")
+        for s in view.stops:
+            window = (
+                f"{s['start']}-{s['end']} ({_hours(s['duration_minutes'])})"
+                if s["start"] and s["end"]
+                else "(times unknown)"
+            )
+            lines.append(
+                f"    [#{s['activity_index']}] {s['poi_name']}  "
+                f"day {s['day']}  {window}"
+            )
+    if view.requirements:
+        lines.append(
+            f"  Requirements they cannot all meet ({len(view.requirements)}):"
+        )
+        lines.extend(f"    - {text}" for text in view.requirements)
+    return lines
+
+
+def _headline(r: _RepairReport) -> list[str]:
+    result = r.result
+    if r.state == "CLEAN":
+        return [
+            "result: no edits needed -- every requirement the solver modelled "
+            "already holds."
+        ]
+    if r.state == "REPAIRED":
+        assert result is not None
+        count = len(result.edits)
+        proof = (
+            " (proven minimal: no cheaper repair exists under these weights)"
+            if result.proven_minimal
+            else ""
+        )
+        return [
+            f"result: {count} edit{'' if count == 1 else 's'}, total cost "
+            f"{result.total_cost}{proof}"
+        ]
+    if r.state == "INFEASIBLE":
+        return [
+            "result: INFEASIBLE -- no set of edits satisfies every "
+            "requirement. A conflict core is printed instead of a repair."
+        ]
+    if r.state == "CONFLICT":
+        return ["result: CONFLICT -- these stops cannot all stay in the plan."]
+    if r.state == "NO_CONFLICT":
+        return [
+            "result: no conflict -- every stop can stay in the plan without "
+            "dropping anything.",
+            "  That is not a clean bill of health: the plan may still violate "
+            "a requirement and need",
+            "  edits. Run without --explain-only to find them.",
+        ]
+    if r.explain_only:
+        return [f"result: UNDECIDED -- {r.note}"]
+    status = result.status if result is not None else "UNKNOWN"
+    return [
+        f"result: UNDECIDED -- no repair found within {r.max_seconds:g} s, and "
+        f"the plan was not proven infeasible either (status {status}). "
+        "Neither a repair nor a conflict core is available; raise "
+        "--max-seconds."
+    ]
+
+
+def _render_repair_text(r: _RepairReport) -> str:
+    lines = [f"plan: {r.plan_id}", f"adapter: {r.adapter}"]
+    if r.lost:
+        lines.append(f"lost_fields ({len(r.lost)}): {', '.join(r.lost)}")
+    lines.append("")
+    lines.extend(_headline(r))
+
+    result = r.result
+    if result is not None and result.feasible and not result.proven_minimal:
+        lines.append(
+            f"  NOT PROVEN MINIMAL: the solver stopped at its time limit "
+            f"(status {result.status}). This repair works, but a cheaper one "
+            "may exist. Raise --max-seconds to search further."
+        )
+    lines.append("")
+    # Before the edits and the core, so it cannot be scrolled past.
+    lines.extend(_exclusion_lines(r.exclusions))
+    lines.append("")
+
+    if result is not None and result.feasible and result.edits:
+        lines.append("edits:")
+        for e in result.edits:
+            before = e.before if e.before is not None else "?"
+            after = e.after if e.after is not None else "(removed)"
+            lines.append(
+                f"  {e.kind.value:<14} {e.poi_name} [#{e.activity_index}]  "
+                f"{before} -> {after}   cost {e.cost}"
+            )
+        lines.append(f"total cost: {result.total_cost}")
+        lines.append("")
+    if r.conflict is not None:
+        lines.extend(_core_lines(r.conflict))
+        lines.append("")
+    elif r.state == "INFEASIBLE" and r.note is not None:
+        lines.append(f"conflict core: {r.note}")
+        lines.append("")
+
+    w = r.weights
+    origin = (
+        "defaults -- a modelling choice, not a measurement"
+        if r.weights_source is None
+        else f"from {r.weights_source}"
+    )
+    lines.append(f"weights ({origin}):")
+    lines.append(
+        f"  shift {w.shift_per_minute} per minute, change day {w.change_day}, "
+        f"drop {w.drop_activity}; start times on a {w.grid_minutes} minute grid"
+    )
+    took = f", took {result.solve_seconds:.2f} s" if result is not None else ""
+    lines.append(
+        f"solver: ortools {r.solver_version}, seed {r.seed}, time limit "
+        f"{r.max_seconds:g} s per solve{took}"
+    )
+    lines.extend(["", f"exit code: {r.code}"])
+    return "\n".join(lines)
+
+
+def _run_repair(args: argparse.Namespace) -> int:
+    """Handle ``tripverify repair``.
+
+    Exit ``0`` repaired and proven minimal, or already clean. ``1`` infeasible:
+    the conflict core replaces the repair. ``2`` the run proves nothing -- the
+    repair is not proven minimal, or neither a repair nor infeasibility was
+    established in time. ``64`` usage. ``70`` internal error.
+
+    A core that is not proven minimal still exits ``1``: the conflict is
+    proven, only its explanation is loose, and ``2`` would hide the finding.
+    The looseness is printed beside the core and carried in the JSON.
+
+    ``EmptyCoreError`` means the repair model enforces a requirement outside
+    its assumption literals. That is our defect, so it is reported as one
+    (``70``, nothing on stdout) rather than as "no explanation available".
+    """
+    _require_repair()
+    from tripverify.repair.core import EmptyCoreError
+
+    if not (math.isfinite(args.max_seconds) and args.max_seconds > 0):
+        raise _UsageError(
+            f"--max-seconds must be a positive, finite number, got {args.max_seconds!r}"
+        )
+    try:
+        report = _assemble_repair(args)
+    except EmptyCoreError as exc:
+        print(
+            "tripverify: internal error: empty-core trap. The solver found "
+            "the model infeasible but blamed no requirement; this is a "
+            "defect in tripverify's repair model, not in your plan. "
+            f"Please report it. Detail: {exc}",
+            file=sys.stderr,
+        )
+        return EXIT_INTERNAL
+    except _InternalError as exc:
+        print(f"tripverify: internal error: {exc}", file=sys.stderr)
+        return EXIT_INTERNAL
+
+    _emit(
+        json.dumps(
+            _repair_payload(report), ensure_ascii=False, indent=2, allow_nan=False
+        )
+        if args.output_format == "json"
+        else _render_repair_text(report)
+    )
+    return report.code
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point. Returns the process exit code; see the module docstring."""
     _use_utf8_for_console()
@@ -1014,6 +1627,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "run":
             return _run_run(args)
+        if args.command == "repair":
+            return _run_repair(args)
         return _run_verify(args)
     except _UsageError as exc:
         print(f"tripverify: error: {exc}", file=sys.stderr)

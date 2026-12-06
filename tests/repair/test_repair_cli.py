@@ -1,0 +1,727 @@
+"""``tripverify repair``: what the user is told, and what they are not allowed to miss.
+
+Most of this file is about presentation, because the solver is tested elsewhere
+and the CLI's whole contribution is deciding what a person reads:
+
+* an activity the solver **could not consider** (no start time, no price) is the
+  repair layer's ``UNDECIDABLE``; printing a tidy repair that silently omits it
+  is the failure this project exists to object to;
+* a conflict core is complete but not yet an explanation, so it is grouped into
+  the stops that must stay and the requirements they cannot all meet;
+* a core that is **not proven minimal** must say so, because a reader told
+  "these three requirements conflict" assumes all three are needed;
+* the weights that defined "cheapest" are printed, because their defaults are a
+  modelling choice rather than a measurement.
+
+Exit codes are asserted as the constants ``cli`` exports, not as bare numbers,
+except for the one this task introduces (``EXIT_INTERNAL``).
+"""
+
+from __future__ import annotations
+
+import json
+import random
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tripverify import cli
+from tripverify.cli import main
+from tripverify.repair import core as core_module
+from tripverify.repair.core import Conflict, EmptyCoreError
+from tripverify.repair.edits import RepairResult
+
+# -- plan files ----------------------------------------------------------------
+
+
+def _act(
+    name: str,
+    start: str | None,
+    end: str | None,
+    day: int = 1,
+    cost: str | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {"poi_name": name, "day": day}
+    if start is not None:
+        out["start"] = start
+    if end is not None:
+        out["end"] = end
+    if cost is not None:
+        out["cost"] = {"amount": cost, "currency": "CNY"}
+    return out
+
+
+def _write(
+    tmp_path: Path,
+    activities: list[dict[str, Any]],
+    *,
+    days: int = 1,
+    budget: str | None = None,
+    name: str = "plan.json",
+) -> Path:
+    doc: dict[str, Any] = {"days": days, "activities": activities}
+    if budget is not None:
+        doc["budget"] = {"amount": budget, "currency": "CNY"}
+    path = tmp_path / name
+    path.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def _clean_file(tmp_path: Path) -> Path:
+    return _write(
+        tmp_path,
+        [_act("Gulangyu Islet", "09:00", "11:00"), _act("Nanputuo Temple", "11:30", "12:30")],
+    )
+
+
+def _overlapping_file(tmp_path: Path) -> Path:
+    # The later stop is the one the tie-break edits, so it is the one named.
+    return _write(
+        tmp_path,
+        [_act("Nanputuo Temple", "09:00", "11:00"), _act("Gulangyu Islet", "10:00", "12:00")],
+    )
+
+
+def _unfixable_file(tmp_path: Path) -> Path:
+    # A stop with no times cannot be placed, so it cannot be dropped either,
+    # and its known price alone is over the budget. No edit set helps.
+    return _write(
+        tmp_path,
+        [_act("Mystery Dinner", None, None, cost="500"), _act("Gulangyu Islet", "09:00", "11:00")],
+        budget="100",
+    )
+
+
+def _three_ten_hour_file(tmp_path: Path) -> Path:
+    # Any two ten-hour windows fit in a day; all three do not.
+    return _write(
+        tmp_path,
+        [
+            _act("Gulangyu Islet", "06:00", "16:00"),
+            _act("Nanputuo Temple", "06:00", "16:00"),
+            _act("Zhongshan Road", "06:00", "16:00"),
+        ],
+    )
+
+
+def _timeless_file(tmp_path: Path) -> Path:
+    return _write(
+        tmp_path,
+        [
+            _act("Gulangyu Islet", "09:00", "11:00"),
+            _act("Mystery Dinner", None, None),
+            _act("Half Known Walk", "13:00", None),
+        ],
+    )
+
+
+def _pathological_file(tmp_path: Path) -> Path:
+    # Forty one-to-two-hour stops, scattered through five morning hours of one
+    # day: far more than fit, and hard enough that no optimum is proven in
+    # half a second. Seeded, so the instance is the same on every machine.
+    rng = random.Random(1)
+    activities: list[dict[str, Any]] = []
+    for i in range(40):
+        start = rng.randrange(9 * 60, 14 * 60, 15)
+        end = start + rng.choice([60, 90, 120])
+        activities.append(
+            _act(f"Stop {i:02d}", f"{start // 60:02d}:{start % 60:02d}", f"{end // 60:02d}:{end % 60:02d}")
+        )
+    return _write(tmp_path, activities, name="pathological.json")
+
+
+def _run(args: list[str], capsys: pytest.CaptureFixture[str]) -> tuple[int, str, str]:
+    code = main(args)
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def _json(args: list[str], capsys: pytest.CaptureFixture[str]) -> tuple[int, dict[str, Any]]:
+    code, out, _ = _run([*args, "--format", "json"], capsys)
+    payload: dict[str, Any] = json.loads(out)
+    assert payload["exit_code"] == code
+    return code, payload
+
+
+# -- a clean plan ----------------------------------------------------------------
+
+
+def test_a_clean_plan_reports_no_edits_and_exits_zero(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, _ = _run(["repair", str(_clean_file(tmp_path))], capsys)
+    assert code == cli.EXIT_OK
+    assert "no edits" in out.lower()
+    assert "SHIFT_TIME" not in out
+
+
+def test_a_clean_plan_still_says_it_considered_everything(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # "Nothing was left out" is a claim, so it is stated rather than implied by
+    # the absence of a warning.
+    _, out, _ = _run(["repair", str(_clean_file(tmp_path))], capsys)
+    assert "could not be considered: none" in out.lower()
+
+
+# -- repairing --------------------------------------------------------------------
+
+
+def test_the_text_output_lists_each_edit_with_its_cost(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, _ = _run(["repair", str(_overlapping_file(tmp_path))], capsys)
+    assert code == cli.EXIT_OK
+    assert "SHIFT_TIME" in out and "Gulangyu" in out
+    assert "cost" in out.lower()
+    assert "total cost" in out.lower()
+    assert "proven minimal" in out.lower()
+    assert "not proven minimal" not in out.lower()
+
+
+def test_edits_are_labelled_with_the_original_activity_index(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Two stops can share a name; the index is what identifies one.
+    _, out, _ = _run(["repair", str(_overlapping_file(tmp_path))], capsys)
+    assert "[#1]" in out
+
+
+def test_json_output_round_trips_through_the_result_model(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, payload = _json(["repair", str(_overlapping_file(tmp_path))], capsys)
+    assert code == cli.EXIT_OK
+    result = RepairResult.model_validate(payload["result"])
+    assert result.feasible and result.proven_minimal
+    assert [e.kind.value for e in result.edits] == ["SHIFT_TIME"]
+    assert result.repaired_plan is not None
+    assert payload["state"] == "REPAIRED"
+
+
+def test_json_is_strict_and_keeps_non_ascii_names(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _write(
+        tmp_path,
+        [_act("鼓浪屿", "09:00", "11:00"), _act("南普陀寺", "10:00", "12:00")],
+    )
+    _, out, _ = _run(["repair", str(path), "--format", "json"], capsys)
+    assert "南普陀寺" in out  # not \u-escaped
+    json.loads(out, parse_constant=lambda c: pytest.fail(f"non-RFC-8259 token {c}"))
+
+
+def test_text_output_survives_non_ascii_names(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _write(
+        tmp_path,
+        [_act("鼓浪屿", "09:00", "11:00"), _act("南普陀寺", "10:00", "12:00")],
+    )
+    code, out, _ = _run(["repair", str(path)], capsys)
+    assert code == cli.EXIT_OK
+    assert "南普陀寺" in out
+
+
+# -- weights ----------------------------------------------------------------------
+
+
+def test_the_weights_used_are_printed_and_defaults_are_labelled_a_choice(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, out, _ = _run(["repair", str(_overlapping_file(tmp_path))], capsys)
+    lowered = out.lower()
+    assert "weights" in lowered
+    assert "120" in out and "240" in out  # change_day, drop_activity
+    assert "modelling choice" in lowered
+
+
+def test_weights_file_changes_the_chosen_repair(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    plan = _write(
+        tmp_path,
+        [_act("Nanputuo Temple", "09:00", "11:00"), _act("Gulangyu Islet", "10:00", "12:00")],
+        days=2,
+    )
+    _, default = _json(["repair", str(plan)], capsys)
+    assert [e["kind"] for e in default["result"]["edits"]] == ["SHIFT_TIME"]
+
+    weights = tmp_path / "w.json"
+    weights.write_text(json.dumps({"change_day": 0}), encoding="utf-8")
+    code, custom = _json(["repair", str(plan), "--weights", str(weights)], capsys)
+    assert code == cli.EXIT_OK
+    assert [e["kind"] for e in custom["result"]["edits"]] == ["CHANGE_DAY"]
+    assert custom["result"]["weights"]["change_day"] == 0
+    assert custom["weights_source"] == str(weights)
+
+
+def test_custom_weights_are_not_called_a_modelling_choice_default(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    weights = tmp_path / "w.json"
+    weights.write_text(json.dumps({"drop_activity": 50}), encoding="utf-8")
+    _, out, _ = _run(
+        ["repair", str(_overlapping_file(tmp_path)), "--weights", str(weights)], capsys
+    )
+    assert "50" in out
+    assert str(weights) in out
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "not json at all",
+        "[1, 2, 3]",
+        '{"change_dya": 5}',  # a misspelt weight must not silently fall back
+        '{"grid_minutes": 7}',  # must divide 60
+        '{"drop_activity": -1}',
+    ],
+)
+def test_a_bad_weights_file_is_a_usage_error(
+    content: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    weights = tmp_path / "w.json"
+    weights.write_text(content, encoding="utf-8")
+    code, out, err = _run(
+        ["repair", str(_clean_file(tmp_path)), "--weights", str(weights)], capsys
+    )
+    assert code == cli.EXIT_USAGE
+    assert out == ""
+    assert "weights" in err.lower()
+
+
+def test_a_missing_weights_file_is_a_usage_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, _, err = _run(
+        ["repair", str(_clean_file(tmp_path)), "--weights", str(tmp_path / "nope.json")],
+        capsys,
+    )
+    assert code == cli.EXIT_USAGE and "weights" in err.lower()
+
+
+# -- exclusions: the counterpart of UNDECIDABLE -------------------------------------
+
+
+def test_exclusions_are_printed_not_hidden(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, _ = _run(["repair", str(_timeless_file(tmp_path))], capsys)
+    assert code == cli.EXIT_OK
+    assert "could not be considered" in out.lower()
+    assert "Mystery Dinner" in out and "Half Known Walk" in out
+    # Each says which field was unknown, not just that something was.
+    assert "start" in out and "end" in out
+
+
+def test_exclusions_come_before_the_edits_so_they_cannot_be_scrolled_past(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    plan = _write(
+        tmp_path,
+        [
+            _act("Nanputuo Temple", "09:00", "11:00"),
+            _act("Gulangyu Islet", "10:00", "12:00"),
+            _act("Mystery Dinner", None, None),
+        ],
+    )
+    _, out, _ = _run(["repair", str(plan)], capsys)
+    assert out.lower().index("could not be considered") < out.index("SHIFT_TIME")
+
+
+def test_a_clean_result_with_exclusions_does_not_claim_the_whole_plan_is_fine(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, out, _ = _run(["repair", str(_timeless_file(tmp_path))], capsys)
+    lowered = out.lower()
+    assert "no edits" in lowered
+    assert "no claim" in lowered  # about the activities left out
+    assert "could not be considered: none" not in lowered
+
+
+def test_an_unknown_price_under_a_budget_is_an_exclusion_too(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    plan = _write(
+        tmp_path,
+        [_act("Gulangyu Islet", "09:00", "11:00", cost="80"), _act("Dinner", "12:00", "13:00")],
+        budget="100",
+    )
+    _, payload = _json(["repair", str(plan)], capsys)
+    fields = {(e["poi_name"], e["field"]) for e in payload["exclusions"]}
+    assert ("Dinner", "cost") in fields
+    assert payload["exclusions"] == payload["result"]["exclusions"]
+
+
+def test_exclusions_are_in_the_json_for_clean_plans_as_well(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, payload = _json(["repair", str(_timeless_file(tmp_path))], capsys)
+    assert {e["poi_name"] for e in payload["exclusions"]} == {"Mystery Dinner", "Half Known Walk"}
+
+
+# -- infeasible: the core instead of a repair --------------------------------------------
+
+
+def test_an_infeasible_plan_prints_the_core_and_exits_one(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, _ = _run(["repair", str(_unfixable_file(tmp_path))], capsys)
+    assert code == cli.EXIT_VIOLATION
+    assert "conflict" in out.lower()
+    assert "budget" in out.lower()
+    assert "SHIFT_TIME" not in out  # no repair is offered
+
+
+def test_an_infeasible_plan_json_carries_the_core_and_its_minimality(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, payload = _json(["repair", str(_unfixable_file(tmp_path))], capsys)
+    assert code == cli.EXIT_VIOLATION
+    result = RepairResult.model_validate(payload["result"])
+    assert not result.feasible and result.repaired_plan is None
+    assert result.conflict_core and result.conflict_proven_minimal is True
+    assert payload["conflict"]["proven_minimal"] is True
+    assert payload["state"] == "INFEASIBLE"
+    # The unplaceable stop is still reported alongside the conflict.
+    assert any(e["poi_name"] == "Mystery Dinner" for e in payload["exclusions"])
+
+
+# -- --explain-only ---------------------------------------------------------------------
+
+
+def test_explain_only_groups_the_core_by_shape(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, _ = _run(
+        ["repair", str(_three_ten_hour_file(tmp_path)), "--explain-only"], capsys
+    )
+    assert code == cli.EXIT_VIOLATION
+    # Not six bullets in solver order: the stops that must stay come first,
+    # each with the day and window that make the conflict visible...
+    assert out.count("must stay in the plan") == 0
+    for name in ("Gulangyu Islet", "Nanputuo Temple", "Zhongshan Road"):
+        stop_line = next(line for line in out.splitlines() if name in line and "day 1" in line)
+        assert "06:00-16:00" in stop_line and "10h00" in stop_line
+    # ...then the requirements they cannot all meet.
+    assert out.count("must not overlap any other activity") == 3
+    assert out.index("06:00-16:00") < out.index("must not overlap any other activity")
+    assert "proven minimal" in out.lower() and "not proven minimal" not in out.lower()
+    assert "SHIFT_TIME" not in out
+
+
+def test_explain_only_does_not_solve_for_a_repair(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tripverify.repair.solve as solve_module
+
+    def boom(*a: Any, **k: Any) -> Any:
+        raise AssertionError("--explain-only must not run the repair solve")
+
+    monkeypatch.setattr(solve_module, "repair", boom)
+    code, _, _ = _run(
+        ["repair", str(_three_ten_hour_file(tmp_path)), "--explain-only"], capsys
+    )
+    assert code == cli.EXIT_VIOLATION
+
+
+def test_explain_only_on_a_plan_with_nothing_in_conflict_says_so_and_exits_zero(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # An overlap is *fixable* by shifting, so with every stop kept there is
+    # no conflict. "No conflict" is not "no violations": the text must not
+    # read as a clean bill of health.
+    code, out, _ = _run(
+        ["repair", str(_overlapping_file(tmp_path)), "--explain-only"], capsys
+    )
+    assert code == cli.EXIT_OK
+    assert "no conflict" in out.lower()
+    assert "without" in out.lower() and "dropping" in out.lower()
+
+
+def test_explain_only_json_has_no_result_but_has_the_conflict_and_weights(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, payload = _json(
+        ["repair", str(_three_ten_hour_file(tmp_path)), "--explain-only"], capsys
+    )
+    assert code == cli.EXIT_VIOLATION
+    assert payload["result"] is None and payload["explain_only"] is True
+    conflict = payload["conflict"]
+    assert conflict["proven_minimal"] is True
+    assert [s["activity_index"] for s in conflict["stops"]] == [0, 1, 2]
+    assert len(conflict["requirements"]) == 3
+    assert payload["weights"]["drop_activity"] == 240
+
+
+def test_explain_only_still_prints_exclusions(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, out, _ = _run(["repair", str(_timeless_file(tmp_path)), "--explain-only"], capsys)
+    assert "could not be considered" in out.lower()
+    assert "Mystery Dinner" in out
+
+
+# -- a core that is not proven minimal ------------------------------------------------------
+
+
+def _loose(monkeypatch: pytest.MonkeyPatch, minimal: bool) -> None:
+    """Make the explanation come back as a valid but possibly-loose core."""
+    real = core_module.extract_conflict
+
+    def patched(*a: Any, **k: Any) -> Conflict:
+        c = real(*a, **k)
+        return Conflict(indices=c.indices, labels=c.labels, proven_minimal=minimal)
+
+    monkeypatch.setattr(core_module, "extract_conflict", patched)
+
+
+def test_a_core_that_is_not_proven_minimal_says_so_in_text(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _loose(monkeypatch, False)
+    code, out, _ = _run(
+        ["repair", str(_three_ten_hour_file(tmp_path)), "--explain-only"], capsys
+    )
+    # The conflict itself is still proven, so this stays a finding (1), not "run invalid".
+    assert code == cli.EXIT_VIOLATION
+    lowered = out.lower()
+    assert "not proven minimal" in lowered
+    assert "unnecessary" in lowered  # what the reader must not assume
+    assert "--max-seconds" in out
+
+
+def test_a_core_that_is_not_proven_minimal_says_so_in_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _loose(monkeypatch, False)
+    _, payload = _json(["repair", str(_unfixable_file(tmp_path))], capsys)
+    assert payload["conflict"]["proven_minimal"] is False
+    result = RepairResult.model_validate(payload["result"])
+    assert result.conflict_proven_minimal is False
+
+
+# -- the run itself was not valid ------------------------------------------------------------
+
+
+def test_a_timeout_exits_two_and_says_the_result_is_not_minimal(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, _ = _run(
+        ["repair", str(_pathological_file(tmp_path)), "--max-seconds", "0.5"], capsys
+    )
+    assert code == cli.EXIT_RUN_INVALID
+    lowered = out.lower()
+    if "no repair" in lowered:  # the solver found nothing at all in time
+        assert "neither" in lowered and "infeasible" in lowered
+    else:
+        assert "not proven minimal" in lowered
+
+
+def test_a_repair_that_works_but_is_not_proven_minimal_still_lists_its_edits(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tripverify.repair.solve as solve_module
+
+    real = solve_module.repair
+
+    def unproven(*a: Any, **k: Any) -> RepairResult:
+        r = real(*a, **k)
+        return r.model_copy(update={"proven_minimal": False, "status": "FEASIBLE"})
+
+    monkeypatch.setattr(solve_module, "repair", unproven)
+    code, out, _ = _run(["repair", str(_overlapping_file(tmp_path))], capsys)
+    assert code == cli.EXIT_RUN_INVALID
+    assert "not proven minimal" in out.lower()
+    assert "SHIFT_TIME" in out  # a repair that works is still shown
+    assert "cheaper" in out.lower()
+
+
+def test_no_solution_and_no_proof_is_neither_a_repair_nor_a_conflict(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tripverify.repair.solve as solve_module
+
+    real = solve_module.repair
+
+    def undecided(*a: Any, **k: Any) -> RepairResult:
+        r = real(*a, **k)
+        return RepairResult(
+            feasible=False,
+            proven_minimal=False,
+            total_cost=0,
+            repaired_plan=None,
+            exclusions=r.exclusions,
+            weights=r.weights,
+            solve_seconds=0.5,
+            status="UNKNOWN",
+            solver_version=r.solver_version,
+        )
+
+    monkeypatch.setattr(solve_module, "repair", undecided)
+    code, payload = _json(["repair", str(_overlapping_file(tmp_path))], capsys)
+    assert code == cli.EXIT_RUN_INVALID
+    assert payload["state"] == "UNDECIDED"
+    assert payload["conflict"] is None  # not "infeasible", and no core invented
+    _, out, _ = _run(["repair", str(_overlapping_file(tmp_path))], capsys)
+    assert "infeasib" in out.lower() and "not proven" in out.lower()
+
+
+def test_a_core_search_that_times_out_exits_two_not_zero(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Undecided is not "no conflict": exiting 0 would read as a clean bill.
+    def slow(*a: Any, **k: Any) -> Conflict:
+        raise core_module.CoreSearchTimeout("not decided in time")
+
+    monkeypatch.setattr(core_module, "extract_conflict", slow)
+    code, out, _ = _run(
+        ["repair", str(_three_ten_hour_file(tmp_path)), "--explain-only"], capsys
+    )
+    assert code == cli.EXIT_RUN_INVALID
+    assert "not decided" in out.lower()
+
+
+def test_an_infeasible_repair_whose_core_times_out_is_still_reported_infeasible(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def slow(*a: Any, **k: Any) -> Conflict:
+        raise core_module.CoreSearchTimeout("not decided in time")
+
+    monkeypatch.setattr(core_module, "extract_conflict", slow)
+    code, out, _ = _run(["repair", str(_unfixable_file(tmp_path))], capsys)
+    # Infeasibility was proven; only the explanation is missing, and it says why.
+    assert code == cli.EXIT_VIOLATION
+    assert "infeasible" in out.lower() and "explanation" in out.lower()
+
+
+# -- an empty core is our bug, not "no explanation" ---------------------------------------------
+
+
+def test_an_empty_core_is_reported_as_an_internal_error_not_as_no_explanation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def trap(*a: Any, **k: Any) -> Conflict:
+        raise EmptyCoreError("a requirement is enforced outside its assumption literal")
+
+    monkeypatch.setattr(core_module, "extract_conflict", trap)
+    code, out, err = _run(["repair", str(_unfixable_file(tmp_path))], capsys)
+    # Not 1: a Python traceback exits 1, and "infeasible" must not be confused with "we are broken".
+    assert code == cli.EXIT_INTERNAL
+    assert code not in (cli.EXIT_OK, cli.EXIT_VIOLATION, cli.EXIT_RUN_INVALID, cli.EXIT_USAGE)
+    assert out == ""
+    assert "internal error" in err.lower() and "empty-core" in err.lower()
+    assert "no explanation" not in err.lower()
+
+
+# -- usage ------------------------------------------------------------------------------------
+
+
+def test_a_missing_plan_file_is_a_usage_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, err = _run(["repair", str(tmp_path / "nope.json")], capsys)
+    assert code == cli.EXIT_USAGE and out == "" and "nope.json" in err
+
+
+def test_a_plan_the_adapter_cannot_read_is_a_usage_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "bad.json"
+    path.write_text(json.dumps({"days": 1, "activities": [{"day": 1}]}), encoding="utf-8")
+    code, _, err = _run(["repair", str(path)], capsys)
+    assert code == cli.EXIT_USAGE and "not a valid canonical plan" in err
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf"])
+def test_max_seconds_must_be_a_positive_finite_number(
+    value: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # CP-SAT reads 0 as "no limit" in some versions, which would turn a bound
+    # into a hang, so this is checked here and not left to the solver.
+    code, out, err = _run(
+        ["repair", str(_clean_file(tmp_path)), "--max-seconds", value], capsys
+    )
+    assert code == cli.EXIT_USAGE and out == "" and "--max-seconds" in err
+
+
+@pytest.mark.parametrize(
+    "argv", [["repair"], ["repair", "p.json", "--max-seconds", "soon"], ["repair", "p.json", "--seed", "x"]]
+)
+def test_argparse_errors_exit_64_and_not_2(
+    argv: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    # argparse's own code is 2, which here would read as "the run was invalid".
+    with pytest.raises(SystemExit) as info:
+        main(argv)
+    assert info.value.code == cli.EXIT_USAGE
+
+
+def test_seed_is_recorded_and_changes_nothing_about_the_cost(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    plan = _overlapping_file(tmp_path)
+    _, a = _json(["repair", str(plan), "--seed", "0"], capsys)
+    _, b = _json(["repair", str(plan), "--seed", "7"], capsys)
+    assert a["seed"] == 0 and b["seed"] == 7
+    assert a["result"]["total_cost"] == b["result"]["total_cost"]
+
+
+def test_the_same_run_twice_prints_the_same_repair(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    plan = _overlapping_file(tmp_path)
+    _, a = _json(["repair", str(plan)], capsys)
+    _, b = _json(["repair", str(plan)], capsys)
+    for payload in (a, b):
+        payload["result"].pop("solve_seconds")
+    assert a == b
+
+
+def test_help_names_the_extra_and_the_exit_codes(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as info:
+        main(["repair", "--help"])
+    assert info.value.code == 0
+    out = capsys.readouterr().out
+    assert 'tripverify[repair]' in out
+    for token in ("--explain-only", "--weights", "--max-seconds", "--seed"):
+        assert token in out
+    assert "64" in out and "conflict" in out.lower()
+
+
+# -- the extra is optional ------------------------------------------------------------------------
+
+
+def test_missing_ortools_exits_64_naming_the_extra_and_verify_still_works() -> None:
+    # In a fresh interpreter, with ortools made unimportable the way an install
+    # without the extra would see it. `verify` shares the process and must not care.
+    code = (
+        "import sys, json, tempfile, os\n"
+        "sys.modules['ortools'] = None\n"
+        "from tripverify.cli import main\n"
+        "plan = {'days': 1, 'activities': ["
+        "{'poi_name': 'A', 'day': 1, 'start': '09:00', 'end': '11:00'}]}\n"
+        "fd, path = tempfile.mkstemp(suffix='.json')\n"
+        "os.write(fd, json.dumps(plan).encode()); os.close(fd)\n"
+        "verify_code = main(['verify', path, '--format', 'json'])\n"
+        "repair_code = main(['repair', path])\n"
+        "os.unlink(path)\n"
+        "print('CODES', verify_code, repair_code)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=120
+    )
+    assert "CODES 0 64" in result.stdout, (result.stdout[-400:], result.stderr[-400:])
+    assert 'pip install "tripverify[repair]"' in result.stderr
+    assert "ortools" in result.stderr
+
+
+def test_importing_cli_does_not_import_ortools() -> None:
+    # Also enforced module-by-module in test_kernel_isolation; repeated here
+    # only for the one module this task changes, so a regression points here.
+    code = "import sys, tripverify.cli; assert 'ortools' not in sys.modules"
+    assert subprocess.run([sys.executable, "-I", "-c", code]).returncode == 0

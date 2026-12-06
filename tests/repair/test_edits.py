@@ -51,6 +51,7 @@ def _infeasible(**overrides: Any) -> RepairResult:
         "repaired_plan": None,
         "status": "INFEASIBLE",
         "conflict_core": ["Activity 0 must fit inside its day"],
+        "conflict_proven_minimal": True,
     }
     fields.update(overrides)
     return _result(**fields)
@@ -189,7 +190,34 @@ def test_a_feasible_result_must_carry_its_plan() -> None:
 
 def test_a_feasible_result_has_no_conflict_core() -> None:
     with pytest.raises(ValidationError):
-        _result(conflict_core=["Activity 0 must fit inside its day"])
+        _result(
+            conflict_core=["Activity 0 must fit inside its day"],
+            conflict_proven_minimal=True,
+        )
+
+
+def test_a_conflict_core_must_say_whether_it_is_proven_minimal() -> None:
+    # A reader told "these requirements conflict" assumes every one is needed.
+    # A core whose minimality is unstated is therefore not constructible.
+    with pytest.raises(ValidationError):
+        _infeasible(conflict_proven_minimal=None)
+
+
+def test_a_core_that_is_not_proven_minimal_is_representable() -> None:
+    r = _infeasible(conflict_proven_minimal=False)
+    assert r.conflict_proven_minimal is False
+
+
+def test_minimality_of_a_core_that_does_not_exist_cannot_be_stated() -> None:
+    # Infeasible with no core computed (e.g. a timeout): neither True nor
+    # False is a claim anyone can stand behind.
+    assert _infeasible(
+        conflict_core=[], conflict_proven_minimal=None
+    ).conflict_proven_minimal is None
+    with pytest.raises(ValidationError):
+        _infeasible(conflict_core=[], conflict_proven_minimal=True)
+    with pytest.raises(ValidationError):
+        _result(conflict_proven_minimal=False)
 
 
 def test_a_result_that_is_not_proven_minimal_still_carries_its_edits() -> None:

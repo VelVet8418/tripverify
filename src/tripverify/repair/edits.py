@@ -114,7 +114,10 @@ class RepairResult(BaseModel):
       ``proven_minimal``. Minimality is a claim about a repair, and there is
       none. That the problem was *proven* unfixable is carried by ``status``
       and ``conflict_core``, which is where a reader should look for it;
-    * a conflict core only ever accompanies infeasibility;
+    * a conflict core only ever accompanies infeasibility, and **always says
+      whether it is proven minimal** (``conflict_proven_minimal``): a reader
+      told "these requirements conflict" assumes every one is needed, which is
+      true only of a shrunk core, so that claim cannot be left implicit;
     * ``total_cost`` must equal the sum of the edit costs, so a headline
       number can never disagree with its own breakdown.
 
@@ -143,6 +146,15 @@ class RepairResult(BaseModel):
         description="Human-readable requirements that cannot hold together; "
         "only populated when infeasible.",
     )
+    conflict_proven_minimal: bool | None = Field(
+        default=None,
+        description=(
+            "Whether every requirement in conflict_core is necessary. None "
+            "exactly when there is no core. False means the core is a valid "
+            "conflict found before the shrink budget ran out: some of its "
+            "items may be unnecessary."
+        ),
+    )
     weights: EditWeights
     solve_seconds: float = Field(ge=0.0)
     status: str = Field(min_length=1, description="Raw solver status name.")
@@ -166,6 +178,8 @@ class RepairResult(BaseModel):
                 raise ValueError("a feasible result must carry its repaired_plan")
             if self.conflict_core:
                 raise ValueError("a feasible result has no conflict core")
+            if self.conflict_proven_minimal is not None:
+                raise ValueError("a feasible result has no core to be minimal")
             expected = sum(e.cost for e in self.edits)
             if self.total_cost != expected:
                 raise ValueError(
@@ -181,5 +195,10 @@ class RepairResult(BaseModel):
             raise ValueError(
                 "an infeasible result cannot be proven_minimal: there is no "
                 "repair to be minimal"
+            )
+        if bool(self.conflict_core) != (self.conflict_proven_minimal is not None):
+            raise ValueError(
+                "conflict_proven_minimal must be stated exactly when there is "
+                "a conflict_core"
             )
         return self
