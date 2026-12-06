@@ -37,7 +37,40 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from tripverify.runner.outcome import MODEL_ATTRIBUTABLE, GenerationRecord, Outcome
 
-__all__ = ["RunSummary", "summarise"]
+__all__ = ["RunSummary", "current_records", "summarise"]
+
+
+def current_records(
+    records: Sequence[GenerationRecord],
+) -> list[GenerationRecord]:
+    """Reduce an append-only ledger to the current state of each generation.
+
+    The ledger never rewrites a line. A generation that hit a gateway 503 and
+    succeeded on the next resume therefore leaves **two** records on disk, and
+    the first describes a failure that no longer exists. Counting both would
+    report a dead failure as live and inflate the batch size — over a
+    multi-day run with retries, systematically.
+
+    One rule: **a ``TRANSPORT_FAIL`` is superseded by anything; nothing else
+    is ever superseded.**
+
+    It follows from what resume does. ``TRANSPORT_FAIL`` is the only outcome
+    resume reruns, so it is the only one a later record can legitimately
+    replace. A second record for a key that already holds a model answer is
+    an anomaly — a forced rerun, a hand-edited ledger — and for an anomaly
+    the safe reading is the first real answer, not the last. Taking the last
+    would let a rerun quietly turn a ``PARSE_FAIL`` into an ``OK`` and move a
+    measured failure rate downwards with nobody asking for it.
+
+    Two failures in a row collapse to one, so a generation that was never
+    repaired is still counted exactly once. Order follows first appearance.
+    """
+    best: dict[str, GenerationRecord] = {}
+    for record in records:
+        current = best.get(record.cache_key)
+        if current is None or current.outcome is Outcome.TRANSPORT_FAIL:
+            best[record.cache_key] = record
+    return list(best.values())
 
 
 def _ratio(numerator: float, denominator: float) -> float:
@@ -61,7 +94,13 @@ class RunSummary(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    total: int = Field(description="Number of records summarised.")
+    total: int = Field(
+        description=(
+            "Number of generations summarised: one per cache key, not "
+            "one per ledger line. A transport failure a later resume "
+            "repaired is counted once, as its repaired outcome."
+        )
+    )
     by_outcome: Mapping[Outcome, int] = Field(
         description="Record count per outcome; every outcome is present."
     )
@@ -92,6 +131,15 @@ class RunSummary(BaseModel):
 def summarise(records: Sequence[GenerationRecord]) -> RunSummary:
     """Count outcomes, total tokens and compute the three failure rates.
 
+    The ledger is collapsed to one record per generation first (see
+    :func:`current_records`), so a ``TRANSPORT_FAIL`` that a later resume
+    repaired is not reported as live. Pass the result of
+    ``Ledger.read_all()`` directly; no pre-filtering is needed.
+
+    For raw per-attempt counts — a different question, about how much the
+    gateway misbehaved rather than about the batch's results — count the
+    records yourself: ``Counter(r.outcome for r in records)``.
+
     The records are only read, never modified.
     """
     by_outcome: Counter[Outcome] = Counter()
@@ -99,7 +147,8 @@ def summarise(records: Sequence[GenerationRecord]) -> RunSummary:
     prompt_tokens = 0
     completion_tokens = 0
 
-    for record in records:
+    effective = current_records(records)
+    for record in effective:
         by_outcome[record.outcome] += 1
         per_model.setdefault(record.model_id, Counter())[record.outcome] += 1
         prompt_tokens += record.prompt_tokens or 0
@@ -109,12 +158,14 @@ def summarise(records: Sequence[GenerationRecord]) -> RunSummary:
     attributable = sum(by_outcome[o] for o in MODEL_ATTRIBUTABLE)
 
     return RunSummary(
-        total=len(records),
+        total=len(effective),
         by_outcome=_full_counts(by_outcome),
         by_model={model: _full_counts(c) for model, c in per_model.items()},
         parse_fail_rate=_ratio(by_outcome[Outcome.PARSE_FAIL], attributable),
         refusal_rate=_ratio(by_outcome[Outcome.REFUSED], attributable),
-        transport_fail_rate=_ratio(by_outcome[Outcome.TRANSPORT_FAIL], len(records)),
+        transport_fail_rate=_ratio(
+            by_outcome[Outcome.TRANSPORT_FAIL], len(effective)
+        ),
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
     )

@@ -755,27 +755,18 @@ def _require_keys(specs: Sequence[ModelSpec]) -> None:
 def _effective_records(
     records: Sequence[GenerationRecord], keys: set[str]
 ) -> list[GenerationRecord]:
-    """One record per grid key: the current state of each generation.
+    """The current state of each generation, restricted to this run's grid.
 
-    The ledger is append-only, so a key repaired by a resume still holds its
-    old ``TRANSPORT_FAIL`` line. Summarising every line would report that
-    superseded failure as live. A later non-failure replaces an earlier
-    record; a failure never displaces a real answer.
+    Two separate filters, and they answer different questions. Membership in
+    ``keys`` drops records belonging to a grid this invocation did not ask
+    for — a ledger shared between a 566-item run and a 30-item pilot holds
+    both. Collapsing supersedes a ``TRANSPORT_FAIL`` that a later resume
+    repaired, and is :func:`~tripverify.runner.summary.current_records`, so
+    the CLI and any library caller agree on what "one generation" means.
     """
-    from tripverify.runner.outcome import Outcome
+    from tripverify.runner.summary import current_records
 
-    best: dict[str, GenerationRecord] = {}
-    for record in records:
-        if record.cache_key not in keys:
-            continue
-        current = best.get(record.cache_key)
-        if (
-            current is None
-            or record.outcome is not Outcome.TRANSPORT_FAIL
-            or current.outcome is Outcome.TRANSPORT_FAIL
-        ):
-            best[record.cache_key] = record
-    return list(best.values())
+    return current_records([r for r in records if r.cache_key in keys])
 
 
 async def _drive(
