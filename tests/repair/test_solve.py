@@ -554,3 +554,78 @@ def test_any_plan_yields_a_consistent_result_and_a_stable_repair(plan: Plan) -> 
         assert r.repaired_plan is not None
         again = repair(r.repaired_plan)
         assert again.edits == [] and again.total_cost == 0
+
+
+# An infeasible repair explains itself: a refusal with no reason is the
+# failure this project exists to object to.
+
+
+def _unrepairable() -> Plan:
+    return _plan(
+        _act("Gulangyu Islet", 1, "09:00", "11:00", _cny("10")),
+        _act("Private Boat", 1, None, None, _cny("500")),
+        budget=_cny("100"),
+    )
+
+
+def test_an_infeasible_result_carries_the_reason_and_whether_it_is_minimal() -> None:
+    r = repair(_unrepairable())
+    assert r.feasible is False and r.status == "INFEASIBLE"
+    assert r.conflict_core == ["The total cost must stay within the budget of 100 CNY"]
+    assert r.conflict_proven_minimal is True
+    assert r.conflict_unavailable is None
+
+
+def test_a_negative_budget_is_explained_by_exactly_the_budget() -> None:
+    plan = _plan(_act("Gulangyu Islet", 1, "09:00", "11:00", _cny("10")), budget=_cny("-6.02"))
+    r = repair(plan)
+    assert r.feasible is False
+    assert r.conflict_core == ["The total cost must stay within the budget of -6.02 CNY"]
+    assert r.conflict_proven_minimal is True
+
+
+def test_a_feasible_result_has_no_core_and_no_minimality_claim() -> None:
+    r = repair(_feasible_plan())
+    assert r.conflict_core == []
+    assert r.conflict_proven_minimal is None and r.conflict_unavailable is None
+
+
+def test_a_core_that_cannot_be_found_in_time_is_not_dressed_up_as_either_alternative(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tripverify.repair import core as core_module
+
+    def timeout(*a: Any, **k: Any) -> Any:
+        raise core_module.CoreSearchTimeout("feasibility was not decided")
+
+    monkeypatch.setattr(solve_module, "extract_conflict", timeout)
+    r = repair(_unrepairable())
+    # Still infeasible, and still proven so; the missing piece is the reason,
+    # and the result says that is what is missing and why.
+    assert r.feasible is False and r.status == "INFEASIBLE"
+    assert r.conflict_core == [] and r.conflict_proven_minimal is None
+    assert r.conflict_unavailable is not None and "not decided" in r.conflict_unavailable
+
+
+def test_an_empty_core_is_a_bug_and_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tripverify.repair import core as core_module
+
+    def trap(*a: Any, **k: Any) -> Any:
+        raise core_module.EmptyCoreError("a requirement is enforced outside its literal")
+
+    monkeypatch.setattr(solve_module, "extract_conflict", trap)
+    with pytest.raises(core_module.EmptyCoreError):
+        repair(_unrepairable())
+
+
+def test_an_explanation_that_finds_nothing_to_explain_is_a_bug_and_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tripverify.repair import core as core_module
+
+    def nothing(*a: Any, **k: Any) -> Any:
+        return core_module.Conflict(indices=(), labels=(), proven_minimal=True)
+
+    monkeypatch.setattr(solve_module, "extract_conflict", nothing)
+    with pytest.raises(solve_module.InconsistentModelError):
+        repair(_unrepairable())

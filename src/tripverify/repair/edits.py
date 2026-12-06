@@ -159,6 +159,17 @@ class RepairResult(BaseModel):
     solve_seconds: float = Field(ge=0.0)
     status: str = Field(min_length=1, description="Raw solver status name.")
 
+    conflict_unavailable: str | None = Field(
+        default=None,
+        description=(
+            "Why an infeasible result has no conflict_core: the explanation "
+            "ran out of time. Infeasibility is still proven; only the reason "
+            "is missing, which is a third state, neither 'explained' nor "
+            "'nothing to explain'. None whenever a core is present or the "
+            "result is feasible."
+        ),
+    )
+
     solver_version: str = Field(
         min_length=1,
         description=(
@@ -180,6 +191,8 @@ class RepairResult(BaseModel):
                 raise ValueError("a feasible result has no conflict core")
             if self.conflict_proven_minimal is not None:
                 raise ValueError("a feasible result has no core to be minimal")
+            if self.conflict_unavailable is not None:
+                raise ValueError("a feasible result has no missing core to explain")
             expected = sum(e.cost for e in self.edits)
             if self.total_cost != expected:
                 raise ValueError(
@@ -200,5 +213,9 @@ class RepairResult(BaseModel):
             raise ValueError(
                 "conflict_proven_minimal must be stated exactly when there is "
                 "a conflict_core"
+            )
+        if self.conflict_core and self.conflict_unavailable is not None:
+            raise ValueError(
+                "conflict_unavailable explains a missing core, but one is present"
             )
         return self

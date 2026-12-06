@@ -31,6 +31,7 @@ import pytest
 from tripverify import cli
 from tripverify.cli import main
 from tripverify.repair import core as core_module
+from tripverify.repair import solve as solve_module
 from tripverify.repair.core import Conflict, EmptyCoreError
 from tripverify.repair.edits import RepairResult
 
@@ -469,6 +470,17 @@ def test_explain_only_still_prints_exclusions(
 # -- a core that is not proven minimal ------------------------------------------------------
 
 
+def _patch_extract(monkeypatch: pytest.MonkeyPatch, fn: Any) -> None:
+    """Replace the explanation everywhere it is looked up.
+
+    ``--explain-only`` calls it through ``core``; an infeasible repair gets it
+    from ``solve``, which imported the name. Patching one would leave the other
+    path running the real thing and the test passing for no reason.
+    """
+    monkeypatch.setattr(core_module, "extract_conflict", fn)
+    monkeypatch.setattr(solve_module, "extract_conflict", fn)
+
+
 def _loose(monkeypatch: pytest.MonkeyPatch, minimal: bool) -> None:
     """Make the explanation come back as a valid but possibly-loose core."""
     real = core_module.extract_conflict
@@ -477,7 +489,7 @@ def _loose(monkeypatch: pytest.MonkeyPatch, minimal: bool) -> None:
         c = real(*a, **k)
         return Conflict(indices=c.indices, labels=c.labels, proven_minimal=minimal)
 
-    monkeypatch.setattr(core_module, "extract_conflict", patched)
+    _patch_extract(monkeypatch, patched)
 
 
 def test_a_core_that_is_not_proven_minimal_says_so_in_text(
@@ -578,7 +590,7 @@ def test_a_core_search_that_times_out_exits_two_not_zero(
     def slow(*a: Any, **k: Any) -> Conflict:
         raise core_module.CoreSearchTimeout("not decided in time")
 
-    monkeypatch.setattr(core_module, "extract_conflict", slow)
+    _patch_extract(monkeypatch, slow)
     code, out, _ = _run(
         ["repair", str(_three_ten_hour_file(tmp_path)), "--explain-only"], capsys
     )
@@ -592,7 +604,7 @@ def test_an_infeasible_repair_whose_core_times_out_is_still_reported_infeasible(
     def slow(*a: Any, **k: Any) -> Conflict:
         raise core_module.CoreSearchTimeout("not decided in time")
 
-    monkeypatch.setattr(core_module, "extract_conflict", slow)
+    _patch_extract(monkeypatch, slow)
     code, out, _ = _run(["repair", str(_unfixable_file(tmp_path))], capsys)
     # Infeasibility was proven; only the explanation is missing, and it says why.
     assert code == cli.EXIT_VIOLATION
@@ -608,7 +620,7 @@ def test_an_empty_core_is_reported_as_an_internal_error_not_as_no_explanation(
     def trap(*a: Any, **k: Any) -> Conflict:
         raise EmptyCoreError("a requirement is enforced outside its assumption literal")
 
-    monkeypatch.setattr(core_module, "extract_conflict", trap)
+    _patch_extract(monkeypatch, trap)
     code, out, err = _run(["repair", str(_unfixable_file(tmp_path))], capsys)
     # Not 1: a Python traceback exits 1, and "infeasible" must not be confused with "we are broken".
     assert code == cli.EXIT_INTERNAL
@@ -725,3 +737,32 @@ def test_importing_cli_does_not_import_ortools() -> None:
     # only for the one module this task changes, so a regression points here.
     code = "import sys, tripverify.cli; assert 'ortools' not in sys.modules"
     assert subprocess.run([sys.executable, "-I", "-c", code]).returncode == 0
+
+
+def test_an_infeasible_repair_is_explained_once_not_re_solved_by_the_cli(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The library attaches the core to an infeasible result; the CLI only
+    # arranges it. A second extraction would double the cost of the rare path.
+    calls: list[int] = []
+    real = core_module.extract_conflict
+
+    def counting(*a: Any, **k: Any) -> Conflict:
+        calls.append(1)
+        return real(*a, **k)
+
+    _patch_extract(monkeypatch, counting)
+    code, _, _ = _run(["repair", str(_unfixable_file(tmp_path))], capsys)
+    assert code == cli.EXIT_VIOLATION and len(calls) == 1
+
+
+def test_a_model_that_disagrees_with_itself_is_an_internal_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def nothing(*a: Any, **k: Any) -> Conflict:
+        return Conflict(indices=(), labels=(), proven_minimal=True)
+
+    _patch_extract(monkeypatch, nothing)
+    code, out, err = _run(["repair", str(_unfixable_file(tmp_path))], capsys)
+    assert code == cli.EXIT_INTERNAL and out == ""
+    assert "internal error" in err.lower() and "defective" in err.lower()

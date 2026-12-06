@@ -1263,9 +1263,34 @@ def _explain(
     return _core_view(conflict, rm, plan), rm.exclusions, None
 
 
+def _view_of(plan: Plan, weights: EditWeights, result: RepairResult) -> _CoreView:
+    """Arrange the core a result already carries, without solving anything.
+
+    The result holds sentences. The model, rebuilt here (it is cheap; only
+    solving is not), says which literal each sentence belongs to, and so which
+    sentences are "this stop must stay" and which are rules.
+    """
+    from tripverify.repair.core import Conflict
+    from tripverify.repair.model import build
+
+    rm = build(plan, weights)
+    index_of = {label: index for index, label in rm.labels.items()}
+    missing = [label for label in result.conflict_core if label not in index_of]
+    if missing:
+        raise _InternalError(
+            "the conflict core names a requirement the model does not have: "
+            f"{missing[0]!r}"
+        )
+    conflict = Conflict(
+        indices=tuple(index_of[label] for label in result.conflict_core),
+        labels=tuple(result.conflict_core),
+        proven_minimal=bool(result.conflict_proven_minimal),
+    )
+    return _core_view(conflict, rm, plan)
+
+
 def _assemble_repair(args: argparse.Namespace) -> _RepairReport:
     from tripverify.repair import solve
-    from tripverify.repair.edits import RepairResult
 
     raw = _read_raw(args.plan)
     plan, adapter, lost = _load_plan(raw, args.adapter)
@@ -1285,23 +1310,23 @@ def _assemble_repair(args: argparse.Namespace) -> _RepairReport:
     }
 
     if args.explain_only:
-        view, exclusions, note = _explain(plan, weights, seed, seconds)
-        if note is not None:
+        found, exclusions, undecided = _explain(plan, weights, seed, seconds)
+        if undecided is not None:
             state, code = "UNDECIDED", EXIT_RUN_INVALID
-            note = f"feasibility was not decided: {note}"
-        elif view is None:
-            state, code = "NO_CONFLICT", EXIT_OK
+            reason: str | None = f"feasibility was not decided: {undecided}"
+        elif found is None:
+            state, code, reason = "NO_CONFLICT", EXIT_OK, None
         else:
             # A core that is not proven minimal is still a proven conflict, so
             # this stays a finding (1). Only the explanation is loose.
-            state, code = "CONFLICT", EXIT_VIOLATION
+            state, code, reason = "CONFLICT", EXIT_VIOLATION, None
         return _RepairReport(
             **common,
             state=state,
             exclusions=exclusions,
             result=None,
-            conflict=view,
-            note=note,
+            conflict=found,
+            note=reason,
             code=code,
         )
 
@@ -1330,27 +1355,16 @@ def _assemble_repair(args: argparse.Namespace) -> _RepairReport:
             code=EXIT_RUN_INVALID,
         )
 
-    view, _, note = _explain(plan, weights, seed, seconds)
-    if view is None and note is None:
-        # The repair solve proved infeasibility under *fewer* assumptions than
-        # the explanation uses, so the explanation cannot be satisfiable.
-        raise _InternalError(
-            "the repair solve proved the plan infeasible but the explanation "
-            "solve found it satisfiable with every stop kept; the two models "
-            "disagree, which is a defect in tripverify"
-        )
-    if view is not None:
-        result = RepairResult.model_validate(
-            {
-                **result.model_dump(),
-                "conflict_core": view.labels,
-                "conflict_proven_minimal": view.proven_minimal,
-            }
-        )
-    elif note is not None:
-        # Infeasibility is proven; only the explanation ran out of time, and
-        # the report says so in place of the core rather than omitting it.
-        note = f"explanation unavailable: {note}"
+    # The library explains an infeasible result itself; nothing is solved again
+    # here. Either there is a core, or ``conflict_unavailable`` says the
+    # explanation ran out of time (infeasibility is proven either way), and
+    # that is printed in place of the core rather than left out.
+    view: _CoreView | None = None
+    note: str | None = None
+    if result.conflict_core:
+        view = _view_of(plan, weights, result)
+    else:
+        note = f"explanation unavailable: {result.conflict_unavailable}"
     return _RepairReport(
         **common,
         state="INFEASIBLE",
@@ -1585,6 +1599,7 @@ def _run_repair(args: argparse.Namespace) -> int:
     """
     _require_repair()
     from tripverify.repair.core import EmptyCoreError
+    from tripverify.repair.solve import InconsistentModelError
 
     if not (math.isfinite(args.max_seconds) and args.max_seconds > 0):
         raise _UsageError(
@@ -1601,7 +1616,7 @@ def _run_repair(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return EXIT_INTERNAL
-    except _InternalError as exc:
+    except (_InternalError, InconsistentModelError) as exc:
         print(f"tripverify: internal error: {exc}", file=sys.stderr)
         return EXIT_INTERNAL
 

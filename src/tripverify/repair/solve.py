@@ -62,15 +62,27 @@ from ortools.sat.python import cp_model
 
 from tripverify.constraints.temporal import MINUTES_PER_DAY
 from tripverify.models import Activity, Plan
+from tripverify.repair.core import CoreSearchTimeout, extract_conflict
 from tripverify.repair.edits import Edit, EditKind, RepairResult
 from tripverify.repair.model import RepairModel, build
 from tripverify.repair.weights import EditWeights
 
-__all__ = ["repair"]
+__all__ = ["InconsistentModelError", "repair"]
 
 #: Below this, a tie-break solve is not worth starting: CP-SAT needs a moment
 #: just to load the model, and a solve with no time cannot prove anything.
 _MIN_TIEBREAK_SECONDS: Final[float] = 0.05
+
+
+class InconsistentModelError(RuntimeError):
+    """The repair solve and the explanation solve disagree about feasibility.
+
+    The repair solve assumes only the requirements and proved the model
+    infeasible. The explanation assumes the requirements *and* the keeps, a
+    superset, so it cannot be satisfiable. If it is, the model is defective.
+    Like ``EmptyCoreError`` this is our bug and not the caller's input, so it
+    is raised rather than reported as an empty explanation.
+    """
 
 
 def _solver_version() -> str:
@@ -234,11 +246,57 @@ def _read(
 
 
 def _failure(
+    plan: Plan,
     rm: RepairModel,
     weights: EditWeights,
     status: str,
     seconds: float,
+    seed: int,
+    max_seconds: float,
 ) -> RepairResult:
+    """An infeasible or undecided result; infeasible ones explain themselves.
+
+    When the solver *proved* infeasibility the conflict core is extracted here,
+    always and not on request: a refusal with no reason attached is the failure
+    this project exists to object to. It costs extra solves, but only on a path
+    that is rare and is exactly where the information is worth paying for.
+
+    Three outcomes of the extraction, none of which becomes an empty core:
+
+    * a core: ``conflict_core`` and ``conflict_proven_minimal`` are filled;
+    * :class:`~tripverify.repair.core.CoreSearchTimeout`: the plan is still
+      proven infeasible, but the reason was not found in time. The result says
+      so in ``conflict_unavailable``;
+    * :class:`~tripverify.repair.core.EmptyCoreError`, or an explanation that
+      finds nothing to explain: defects in the model, raised.
+
+    ``UNKNOWN`` (no solution and no proof within the limit) is not explained:
+    nothing was shown to be infeasible, so there is no conflict to report.
+    Each of the two explanation phases is allowed ``max_seconds``.
+    """
+    started = time.perf_counter()
+    conflict_core: list[str] = []
+    proven: bool | None = None
+    unavailable: str | None = None
+    if status == "INFEASIBLE":
+        try:
+            # A model of its own, never ``rm``: by now ``rm`` carries the repair
+            # solve's assumptions and objective, and explaining *that* returns
+            # a different, larger core than the plan's own conflict.
+            conflict = extract_conflict(
+                build(plan, weights), seed, max_seconds, shrink_seconds=max_seconds
+            )
+        except CoreSearchTimeout as exc:
+            unavailable = str(exc)
+        else:
+            if not conflict.labels:
+                raise InconsistentModelError(
+                    "The repair solve proved the plan infeasible, but the "
+                    "explanation solve (a superset of its assumptions) found "
+                    "it satisfiable. The model is defective."
+                )
+            conflict_core = list(conflict.labels)
+            proven = conflict.proven_minimal
     return RepairResult(
         feasible=False,
         proven_minimal=False,
@@ -246,9 +304,11 @@ def _failure(
         total_cost=0,
         repaired_plan=None,
         exclusions=rm.exclusions,
-        conflict_core=[],
+        conflict_core=conflict_core,
+        conflict_proven_minimal=proven,
+        conflict_unavailable=unavailable,
         weights=weights,
-        solve_seconds=seconds,
+        solve_seconds=seconds + (time.perf_counter() - started),
         status=status,
         solver_version=_solver_version(),
     )
@@ -265,9 +325,10 @@ def repair(
     Returns a :class:`RepairResult`. ``edits == []`` means the plan needed
     nothing and ``repaired_plan == plan``. ``feasible=False`` means no edit set
     works (``status == "INFEASIBLE"``) or none was found in time
-    (``status == "UNKNOWN"``); neither carries a plan. This function does not
-    populate ``conflict_core``: explaining an infeasible plan is
-    :mod:`tripverify.repair.core`'s job.
+    (``status == "UNKNOWN"``); neither carries a plan. A proven-infeasible
+    result carries its ``conflict_core`` and whether that core is
+    ``conflict_proven_minimal``; see :func:`_failure` for what happens when the
+    explanation cannot be produced.
 
     ``max_seconds`` must be positive. ``seed`` and ``weights`` are recorded in
     (or alongside) the result; two calls with the same arguments in the same
@@ -290,7 +351,15 @@ def repair(
 
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         # INFEASIBLE, or UNKNOWN with no solution found in time.
-        return _failure(rm, weights, status_name, time.perf_counter() - started)
+        return _failure(
+            plan,
+            rm,
+            weights,
+            status_name,
+            time.perf_counter() - started,
+            seed,
+            max_seconds,
+        )
 
     best = solver
     if status == cp_model.OPTIMAL:

@@ -314,3 +314,19 @@ def test_an_empty_solver_version_is_rejected() -> None:
     # "" would satisfy a naive presence check while recording nothing.
     with pytest.raises(ValidationError):
         _result(solver_version="")
+
+
+def test_an_unexplained_infeasibility_may_say_why_there_is_no_core() -> None:
+    r = _infeasible(
+        conflict_core=[],
+        conflict_proven_minimal=None,
+        conflict_unavailable="feasibility was not decided in time",
+    )
+    assert r.conflict_unavailable and not r.conflict_core
+
+
+def test_a_reason_for_a_missing_core_cannot_sit_beside_a_core_or_a_repair() -> None:
+    with pytest.raises(ValidationError):
+        _infeasible(conflict_unavailable="timed out")  # a core is present
+    with pytest.raises(ValidationError):
+        _result(conflict_unavailable="timed out")  # feasible
