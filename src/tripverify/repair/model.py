@@ -91,7 +91,13 @@ What the kernel checks, as encoded here
   different currency, or one that is not a finite number, makes the kernel
   answer ``ERROR`` instead of judging the total, so it is excluded from the
   sum, reported, and the budget requirement is enforced only once every such
-  activity has been dropped.
+  activity has been dropped. A **negative** budget is deliberately not in
+  that set: the kernel judges it ``VIOLATED`` (every completion exceeds a
+  ceiling below zero, so the lower-bound ruling is sound), so the solver
+  encodes it as a requirement, finds it unsatisfiable, and names it in the
+  conflict core. Excluding it here was tried and reverted within the hour,
+  because the round-trip tests immediately found the two statements of the
+  rule disagreeing.
 * No budget (``None``, amount ``None``, or an empty itinerary) -> the kernel
   says ``NOT_APPLICABLE`` and so no budget requirement and no cost exclusion
   is produced. A fallback ``limit`` passed to ``BudgetTotal(...)`` is a

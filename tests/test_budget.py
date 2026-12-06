@@ -492,12 +492,28 @@ def test_a_negative_cost_is_not_undecidable() -> None:
     assert conform(plan, "1200") is not VerdictState.UNDECIDABLE
 
 
-def test_a_negative_limit_is_an_error() -> None:
-    assert conform(plan_of(act("A", "10"), budget=None), "-100") is VerdictState.ERROR
+def test_a_negative_limit_is_a_judgement_not_an_error() -> None:
+    # The asymmetry with a negative *cost* is the point, not an oversight.
+    # A negative cost destroys the premise the lower-bound ruling rests on, so
+    # no ruling is sound and the answer is ERROR. A negative ceiling destroys
+    # nothing: known_sum >= 0 > limit, every completion exceeds it, and
+    # VIOLATED is sound. ERROR was tried here and reverted -- the repair layer
+    # states the same rule independently, found the requirement unsatisfiable,
+    # and tests/repair/test_roundtrip.py caught the two sides disagreeing.
+    assert conform(plan_of(act("A", "10"), budget=None), "-100") is VerdictState.VIOLATED
 
 
-def test_a_negative_declared_budget_is_an_error_in_budget_total() -> None:
-    assert check(plan_of(act("A", "10"), budget="-100")) is VerdictState.ERROR
+def test_a_negative_declared_budget_is_violated_in_budget_total() -> None:
+    assert check(plan_of(act("A", "10"), budget="-100")) is VerdictState.VIOLATED
+
+
+def test_a_negative_cost_and_a_negative_limit_are_judged_differently() -> None:
+    # Read together, these two are the argument. Same sign, same field type,
+    # opposite verdicts, because they break different things.
+    negative_cost = plan_of(act("A", "1500"), act("B", "-400"), budget=None)
+    assert conform(negative_cost, "1200") is VerdictState.ERROR
+    negative_limit = plan_of(act("A", "1500"), budget=None)
+    assert conform(negative_limit, "-1200") is VerdictState.VIOLATED
 
 
 def test_zero_remains_a_good_cost_and_a_good_limit() -> None:

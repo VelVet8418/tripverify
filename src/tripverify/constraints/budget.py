@@ -21,9 +21,14 @@ against a limit of 1200 was reported ``VIOLATED``, which is simply wrong if
 the unpriced item is a −400 refund. Any negative amount now lands in
 ``ERROR`` alongside ``NaN`` — present, stated, and not a cost — because with
 one below zero the known subtotal stops bounding anything and the ruling it
-licenses stops being sound. A negative *limit* is ``ERROR`` for the mirror
-reason: no itinerary can spend less than nothing, so ``VIOLATED`` would
-describe the plan when the fault is in the ceiling it was handed.
+licenses stops being sound. A negative *limit*, by contrast, stays a
+judgement and not an error, and the distinction is the whole point: a
+negative cost destroys the premise the ruling rests on, while a negative
+ceiling destroys nothing. ``known_sum >= 0 > limit`` holds, every completion
+exceeds it, and ``VIOLATED`` is sound. Calling it ``ERROR`` was tried and
+reverted: the repair layer encodes the same rule independently, found the
+requirement unsatisfiable, and the round-trip tests caught the two statements
+disagreeing within the hour.
 
 The premise is deliberately **not** enforced on ``Money`` itself.
 ``scaffold-v1`` is frozen, and its schema text never tells a model that costs
@@ -214,18 +219,6 @@ class BudgetTotal(Constraint):
                 f"not in a fact nobody supplied.",
                 source_values={_LIMIT_KEY: str(limit_amount)},
             )
-        if limit_amount < _ZERO:
-            return self._verdict(
-                VerdictState.ERROR,
-                f"The budget is negative ({limit_amount} {limit.currency}), "
-                f"which no budget is. Spending cannot fall below zero, so no "
-                f"itinerary whatsoever could meet such a ceiling, and "
-                f"VIOLATED would describe the plan when the fault is in the "
-                f"ceiling it was handed. The figure is present and malformed, "
-                f"so this is ERROR.",
-                source_values={_LIMIT_KEY: str(limit_amount)},
-            )
-
 
         source_values: dict[str, str] = {}
         known_indices: list[int] = []
@@ -470,18 +463,6 @@ class BudgetConformance(Constraint):
                 f"configuration supplied, not in a fact nobody supplied.",
                 source_values={_LIMIT_KEY: str(limit_amount)},
             )
-        if limit_amount < _ZERO:
-            return self._verdict(
-                VerdictState.ERROR,
-                f"The budget is negative ({limit_amount} {limit.currency}), "
-                f"which no budget is. Spending cannot fall below zero, so no "
-                f"itinerary whatsoever could meet such a ceiling, and "
-                f"VIOLATED would describe the plan when the fault is in the "
-                f"ceiling it was handed. The figure is present and malformed, "
-                f"so this is ERROR.",
-                source_values={_LIMIT_KEY: str(limit_amount)},
-            )
-
 
         source_values: dict[str, str] = {}
         known_indices: list[int] = []
