@@ -312,6 +312,7 @@ flowchart TD
     MCS --> RES["RepairResult.repaired_plan<br/>proven_minimal only if status was OPTIMAL"]
     F -->|no| CORE["repair.core.extract_conflict<br/>conflict core, shrunk by deletion"]
     RES --> RT["round trip, held by the command:<br/>verify_all on the repaired plan before it is printed,<br/>a VIOLATED modelled constraint exits 3"]
+    CORE --> RT2["same check, other direction:<br/>verify_all on the plan as given,<br/>no VIOLATED modelled constraint exits 3"]
 ```
 
 Repair is a **minimum weighted correction set**. The hard constraints are the
@@ -335,9 +336,10 @@ exit code: 1
 
 The solver never reads a verdict: `repair.model` restates
 `temporal_consistency` and `budget_total` as CP-SAT expressions, so the two
-statements of each rule are independent. Every plan the command hands back is
-run through `verify_all` before it is printed, so that independence is checked
-on *your* plan and not only on the plans the round-trip tests thought of:
+statements of each rule are independent. Whichever of its two answers the
+command gives, it checks that answer with `verify_all` before printing it, so
+the independence is tested on *your* plan and not only on the plans the
+round-trip tests thought of:
 
 ```
 re-verification (the kernel, run again on the repaired plan):
@@ -346,19 +348,34 @@ re-verification (the kernel, run again on the repaired plan):
   [UNDECIDABLE]     opening_hours            not modelled -- the repair made no claim about it
 ```
 
-`UNDECIDABLE` is reported, never punished: `opening_hours` and
-`transit_feasibility` have no provider on this path, and failing on them would
-make the strict convention this command's implicit default. A *modelled*
-constraint that is still `VIOLATED` is another matter — the CP-SAT and kernel
-statements of one rule disagree, which is a defect in tripverify rather than in
-your plan, and it exits `3`. The checker is the specification — when a round
-trip fails, the CP-SAT side is what changes.
+Both directions are checked, because both are claims:
+
+- **"here is a repaired plan"** — nothing the solver models may still be
+  `VIOLATED` on the plan that comes back.
+- **"no set of edits fixes this plan"** — at least one constraint the solver
+  models must be `VIOLATED` on the plan *as given*. Otherwise the command is
+  about to print a conflict core and exit `1`, a finding against your
+  itinerary, for something the checker will not stand behind.
+
+Only `VIOLATED` counts, in either direction. `UNDECIDABLE` is reported and
+never punished: `opening_hours` and `transit_feasibility` have no provider on
+this path, and failing on them would make the strict convention this command's
+implicit default. `ERROR` does not count either — it means no judgement could
+be computed, which is weaker than "this is wrong", and that distinction is not
+pedantry. It is the one divergence this project has had: a negative cost made
+the kernel answer `ERROR` on the budget while the solver called the plan
+unrepairable, so a user would have been told their budget requirement could not
+be met when the checker's answer was that it could not judge the budget at all.
+
+A failed check exits `3` and says, in the output, that the defect is in
+tripverify and not in your plan. The checker is the specification — when a
+round trip fails, the CP-SAT side is what changes.
 
 Exit codes: `0` repaired and proven minimal, or already clean; `1` infeasible,
 so a conflict core is printed instead of a repair; `2` the run proves nothing —
 the repair is not proven minimal, or nothing was decided in time; `3` the
-repaired plan does not verify; `64` usage; `70` an internal error in the repair
-model.
+kernel does not back up the answer, in either direction; `64` usage; `70` an
+internal error in the repair model.
 
 Three things it will not do:
 

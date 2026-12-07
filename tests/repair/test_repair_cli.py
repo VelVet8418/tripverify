@@ -642,40 +642,46 @@ def test_an_empty_core_is_reported_as_an_internal_error_not_as_no_explanation(
 # -- the round trip, now held by the command and not only by the test suite -------------------
 
 
-class _AlwaysViolated(Constraint):
-    """A stand-in for a modelled constraint that refuses the repaired plan.
+class _Stubbed(Constraint):
+    """A stand-in for a modelled constraint that reports whatever it is told.
 
     A genuine divergence cannot be produced from a fixture: if one existed,
     ``model.py`` would be wrong and this suite would already be red. So the
-    only way to exercise the branch is to make the checker disagree on
+    only way to exercise either branch is to make the checker disagree on
     purpose, under a ``constraint_id`` the solver claims to model.
     """
 
-    constraint_id = "temporal_consistency"
+    def __init__(self, constraint_id: str, state: VerdictState) -> None:
+        self.constraint_id = constraint_id
+        self._state = state
 
     def check(self, plan: Plan, providers: Mapping[str, Provider]) -> Verdict:
         return Verdict(
             constraint_id=self.constraint_id,
-            state=VerdictState.VIOLATED,
+            state=self._state,
             evidence=Evidence(
                 elements=[0],
                 source_values={},
-                rationale="stub: this constraint never accepts anything",
+                rationale=f"stub: this constraint always reports {self._state}",
                 provider_version=None,
             ),
         )
 
 
-def _stub_modelled_constraint(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Swap ``temporal_consistency`` for one that is always ``VIOLATED``.
+def _stub_modelled(
+    monkeypatch: pytest.MonkeyPatch, state: VerdictState, *, only: str | None = None
+) -> None:
+    """Make the modelled constraints report ``state`` whatever the plan says.
 
     Patched on ``cli``, where the name was imported, so the real registry (and
-    its cache) is untouched and every other constraint still runs.
+    its cache) is untouched and every unmodelled constraint still runs for
+    real. ``only`` stubs a single id and leaves the other modelled one alone.
     """
-    others = [c for c in default_constraints() if c.constraint_id != "temporal_consistency"]
+    targets = {only} if only is not None else set(cli._MODELLED_CONSTRAINTS)
+    others = [c for c in default_constraints() if c.constraint_id not in targets]
 
     def stubbed() -> list[Constraint]:
-        return [_AlwaysViolated(), *others]
+        return [*(_Stubbed(cid, state) for cid in sorted(targets)), *others]
 
     monkeypatch.setattr(cli, "default_constraints", stubbed)
 
@@ -696,15 +702,16 @@ def test_repair_reverifies_and_prints_the_result(
 
     _, payload = _json(["repair", str(_overlapping_file(tmp_path))], capsys)
     rv = payload["reverification"]
+    assert rv["plan"] == "repaired"
     assert rv["verdicts"]["temporal_consistency"] == "SATISFIED"
     assert sorted(rv["modelled"]) == ["budget_total", "temporal_consistency"]
-    assert rv["divergent"] == []
+    assert rv["divergent"] == [] and rv["divergence"] is None
 
 
 def test_a_repair_that_does_not_verify_clean_exits_nonzero_and_says_so(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _stub_modelled_constraint(monkeypatch)
+    _stub_modelled(monkeypatch, VerdictState.VIOLATED, only="temporal_consistency")
     code, out, _ = _run(["repair", str(_overlapping_file(tmp_path))], capsys)
 
     assert code == cli.EXIT_DIVERGENCE
@@ -721,7 +728,9 @@ def test_a_repair_that_does_not_verify_clean_exits_nonzero_and_says_so(
     assert "SHIFT_TIME" in out
 
     _, payload = _json(["repair", str(_overlapping_file(tmp_path))], capsys)
-    assert payload["reverification"]["divergent"] == ["temporal_consistency"]
+    rv = payload["reverification"]
+    assert rv["divergent"] == ["temporal_consistency"]
+    assert rv["divergence"] == "repair_not_verified"
     assert payload["exit_code"] == cli.EXIT_DIVERGENCE
 
 
@@ -756,16 +765,153 @@ def test_reverification_covers_only_modelled_constraints(
 def test_an_infeasible_plan_still_prints_its_conflict_core_unchanged(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # There is no repaired plan, so there is nothing to re-verify, and the
-    # absence must read as "not applicable" rather than as a clean round trip.
+    # The core itself is untouched by the re-verification added around it.
     code, out, _ = _run(["repair", str(_unfixable_file(tmp_path))], capsys)
     assert code == cli.EXIT_VIOLATION
     assert "conflict core" in out.lower() and "budget" in out.lower()
-    assert "re-verification" not in out.lower()
+    assert "SHIFT_TIME" not in out
+    assert "divergence" not in out.lower()
 
     _, payload = _json(["repair", str(_unfixable_file(tmp_path))], capsys)
-    assert payload["reverification"] is None
     assert payload["state"] == "INFEASIBLE"
+    assert payload["conflict"]["proven_minimal"] is True
+    assert payload["reverification"]["divergence"] is None
+
+
+# -- the other direction: an infeasibility the kernel does not confirm ------------------------
+#
+# ``test_roundtrip`` asserts it as a property: if the solver proves INFEASIBLE,
+# the kernel must see at least one modelled constraint VIOLATED. Unconfirmed,
+# the CLI is about to print a conflict core and exit 1 -- a finding against the
+# user's plan -- for something the checker will not stand behind. It is the same
+# defect as the feasible direction, pointing the other way, and it is the one
+# that actually bit this project: a negative cost made the solver say "your
+# budget requirement cannot be met" where the kernel said "I cannot judge this
+# budget at all".
+
+
+def test_an_infeasible_plan_reverifies_the_plan_as_given_and_the_kernel_confirms_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # There is no repaired plan to check, so the claim under test is the other
+    # one the command makes: "no edit set fixes this". That is only a claim
+    # about a broken plan if the kernel agrees the plan is broken.
+    code, out, _ = _run(["repair", str(_unfixable_file(tmp_path))], capsys)
+    assert code == cli.EXIT_VIOLATION
+    lowered = out.lower()
+    assert "re-verification" in lowered
+    assert "as given" in lowered  # not the repaired plan: there isn't one
+    assert "confirm" in lowered
+
+    _, payload = _json(["repair", str(_unfixable_file(tmp_path))], capsys)
+    rv = payload["reverification"]
+    assert rv["plan"] == "original"
+    # The kernel's own reading of why no edit helps: 500 spent against a 100 budget.
+    assert rv["verdicts"]["budget_total"] == "VIOLATED"
+    assert rv["confirmed_by"] == ["budget_total"]
+    assert rv["divergence"] is None
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        # The two the brief singles out, and the reason today's bug was a bug:
+        # neither "cannot be judged" nor "no provider answered" is "is wrong",
+        # and a conflict core says something is wrong.
+        VerdictState.ERROR,
+        VerdictState.UNDECIDABLE,
+        # And the two that trivially fail to confirm it.
+        VerdictState.SATISFIED,
+        VerdictState.NOT_APPLICABLE,
+    ],
+    ids=["error", "undecidable", "satisfied", "not_applicable"],
+)
+def test_an_infeasible_core_no_modelled_constraint_confirms_is_a_divergence(
+    state: VerdictState,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_modelled(monkeypatch, state)
+    code, out, _ = _run(["repair", str(_unfixable_file(tmp_path))], capsys)
+
+    # Emphatically not 1: exiting 1 would record a finding against the user's
+    # plan that the checker refuses to stand behind.
+    assert code == cli.EXIT_DIVERGENCE
+    assert code not in (cli.EXIT_OK, cli.EXIT_VIOLATION, cli.EXIT_RUN_INVALID, cli.EXIT_INTERNAL)
+    lowered = out.lower()
+    assert "divergence" in lowered
+    assert "tripverify" in lowered and "not in your plan" in lowered
+    # ERROR and UNDECIDABLE are named as not counting, since that is the
+    # distinction a reader is most likely to get wrong.
+    assert "error" in lowered and "undecidable" in lowered
+    # The core is still printed: a bug report needs what the solver claimed.
+    assert "conflict core" in lowered
+
+    _, payload = _json(["repair", str(_unfixable_file(tmp_path))], capsys)
+    rv = payload["reverification"]
+    assert rv["plan"] == "original"
+    assert rv["confirmed_by"] == []
+    assert rv["divergence"] == "infeasibility_not_confirmed"
+    assert rv["verdicts"]["temporal_consistency"] == state.value
+    assert payload["exit_code"] == cli.EXIT_DIVERGENCE
+    # The conflict core the solver produced is reported unchanged beside it.
+    assert payload["conflict"]["labels"]
+
+
+def test_one_modelled_violation_is_enough_to_confirm_an_infeasibility(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The invariant is "at least one", not "the one the core blamed". The core
+    # here names the budget; a VIOLATED temporal_consistency confirms it just
+    # as well, because the claim being checked is "this plan is broken", not
+    # "this plan is broken in the way I said".
+    _stub_modelled(monkeypatch, VerdictState.ERROR, only="budget_total")
+    plan = _write(
+        tmp_path,
+        [
+            _act("Nanputuo Temple", "09:00", "11:00"),
+            _act("Gulangyu Islet", "10:00", "12:00"),
+            _act("Mystery Dinner", None, None, cost="500"),
+        ],
+        budget="100",
+    )
+    code, payload = _json(["repair", str(plan)], capsys)
+    rv = payload["reverification"]
+    if payload["state"] == "INFEASIBLE":
+        assert rv["confirmed_by"] == ["temporal_consistency"]
+        assert rv["divergence"] is None
+        assert code == cli.EXIT_VIOLATION
+    else:  # a repair exists; the other direction applies and must be clean
+        assert rv["plan"] == "repaired" and rv["divergence"] is None
+
+
+def test_an_undecided_run_has_nothing_to_reverify(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Neither a repair nor a proof of infeasibility: the command makes no claim
+    # here, so there is no claim to check, and `null` says that rather than
+    # implying a round trip came back clean.
+    real = solve_module.repair
+
+    def undecided(*a: Any, **k: Any) -> RepairResult:
+        r = real(*a, **k)
+        return RepairResult(
+            feasible=False,
+            proven_minimal=False,
+            total_cost=0,
+            repaired_plan=None,
+            exclusions=r.exclusions,
+            weights=r.weights,
+            solve_seconds=0.5,
+            status="UNKNOWN",
+            solver_version=r.solver_version,
+        )
+
+    monkeypatch.setattr(solve_module, "repair", undecided)
+    code, payload = _json(["repair", str(_overlapping_file(tmp_path))], capsys)
+    assert code == cli.EXIT_RUN_INVALID
+    assert payload["reverification"] is None
 
 
 # -- usage ------------------------------------------------------------------------------------

@@ -295,6 +295,7 @@ flowchart TD
     MCS --> RES["RepairResult.repaired_plan<br/>仅当 status 为 OPTIMAL 时 proven_minimal"]
     F -->|否| CORE["repair.core.extract_conflict<br/>冲突核，按删除法收缩"]
     RES --> RT["由命令本身守住的往返校验：<br/>打印之前先对修复后计划跑 verify_all，<br/>被建模的约束上出现 VIOLATED 即退出 3"]
+    CORE --> RT2["同一个校验的另一个方向：<br/>对原始计划跑 verify_all，<br/>被建模的约束上没有 VIOLATED 即退出 3"]
 ```
 
 修复就是一个 **最小权重纠正集**。硬约束是计划的可行性要求；软约束说的是「保持
@@ -315,9 +316,9 @@ exit code: 1
 ```
 
 求解器从不读取判定结果：`repair.model` 把 `temporal_consistency` 和
-`budget_total` 重述为 CP-SAT 表达式，于是每条规则都有两份互相独立的陈述。命令交
-回的每一份计划，都会先跑一遍 `verify_all` 再打印，所以这份独立性是在 *你这份*
-计划上被检验的，而不只是在往返测试想得到的那些计划上：
+`budget_total` 重述为 CP-SAT 表达式，于是每条规则都有两份互相独立的陈述。无论命
+令给出的是哪一种答案，它都会先用 `verify_all` 校验这个答案再打印出来，所以这份
+独立性是在 *你这份* 计划上被检验的，而不只是在往返测试想得到的那些计划上：
 
 ```
 re-verification (the kernel, run again on the repaired plan):
@@ -326,16 +327,29 @@ re-verification (the kernel, run again on the repaired plan):
   [UNDECIDABLE]     opening_hours            not modelled -- the repair made no claim about it
 ```
 
-`UNDECIDABLE` 只是如实报出，绝不被惩罚：`opening_hours` 与
-`transit_feasibility` 在这条路径上没有 provider，若因此判定失败，等于让 strict
-口径成了这个命令默认的隐含约定。而一条 *被建模的* 约束仍然 `VIOLATED` 则是另一
-回事——那说明同一条规则的 CP-SAT 陈述与内核陈述互相矛盾，这是 tripverify 自己
-的缺陷，不是你计划的问题，此时退出码为 `3`。检查器才是规范——往返校验失败时，改
-的是 CP-SAT 那一侧。
+两个方向都要校验，因为两者都是断言：
+
+- **「这是修复后的计划」**——交回来的这份计划上，被求解器建模的约束都不能仍然
+  是 `VIOLATED`。
+- **「没有任何改动集能修好这份计划」**——在 *原始* 计划上，至少要有一条被建模的
+  约束是 `VIOLATED`。否则命令就要打印冲突核并以 `1` 退出，也就是在记录上留下一
+  条针对你行程的判定，而检查器并不为它背书。
+
+两个方向都只认 `VIOLATED`。`UNDECIDABLE` 只是如实报出，绝不被惩罚：
+`opening_hours` 与 `transit_feasibility` 在这条路径上没有 provider，若因此判定失
+败，等于让 strict 口径成了这个命令默认的隐含约定。`ERROR` 同样不算——它的意思是
+判定根本算不出来，这比「这里是错的」要弱；而这个区分并非吹毛求疵，它正是本项目
+真实出现过的那次分歧：一笔负成本让内核在预算上给出 `ERROR`，而求解器却说这份计
+划无法修复，于是用户会被告知「你的预算要求无法满足」，而检查器的回答其实是「我
+根本无法判定这份预算」。
+
+校验不通过时退出码为 `3`，并在输出里明说：缺陷在 tripverify，不在你的计划。检查
+器才是规范——往返校验失败时，改的是 CP-SAT 那一侧。
 
 退出码：`0` 修复完成且已证明最小，或本就干净；`1` 不可行，于是打印冲突核而不是
 修复；`2` 本次运行什么都没证明——修复未被证明最小，或在时限内什么也没判定出来；
-`3` 修复后的计划通不过校验；`64` 用法错误；`70` 修复模型自身的内部错误。
+`3` 内核不为这个答案背书（两个方向都算）；`64` 用法错误；`70` 修复模型自身的内
+部错误。
 
 它不会做三件事：
 
