@@ -30,6 +30,23 @@ Reporting "nothing was decidable" as "everything failed" is the exact defect
 this library exists to avoid, and ``NaN`` propagates loudly instead of
 masquerading as a measurement.
 
+Element granularity
+-------------------
+
+:func:`aggregate` counts one judgement per constraint, so a plan that misses
+one opening time out of fifteen scores exactly what a plan that misses all
+fifteen scores. :func:`aggregate_elements` counts one judgement per activity
+instead, from :attr:`~tripverify.verdict.Evidence.element_states`, which only
+constraints declaring ``scope = "activity"`` provide and which
+:func:`~tripverify.constraints.base.run_constraint` checks before any verdict
+leaves the kernel.
+
+Verdicts without an element breakdown -- plan-scope constraints, ``ERROR``,
+and an expected constraint that was never registered -- cannot be counted per
+activity. They are not dropped silently: each is named in
+:attr:`ElementAggregation.not_counted`, so a reader can see what the element
+figures leave out.
+
 This module depends only on :mod:`tripverify.verdict`; it never inspects plans
 or constraints.
 """
@@ -44,7 +61,13 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from tripverify.verdict import Report, VerdictState
 
-__all__ = ["ERROR_RATE_THRESHOLD", "Aggregation", "aggregate"]
+__all__ = [
+    "ERROR_RATE_THRESHOLD",
+    "Aggregation",
+    "ElementAggregation",
+    "aggregate",
+    "aggregate_elements",
+]
 
 #: A run whose error rate exceeds this fraction is not trustworthy enough to
 #: report scores from; see :attr:`Aggregation.run_valid`.
@@ -117,4 +140,63 @@ def aggregate(report: Report) -> Aggregation:
         decidability_rate=_ratio(decided, applicable),
         error_rate=error_rate,
         run_valid=run_valid,
+    )
+
+
+class ElementAggregation(BaseModel):
+    """Activity-level counts and pass rates for one report.
+
+    The unit is one (constraint, activity) judgement. ``strict``, ``lenient``
+    and ``scoped`` follow the same conventions as :class:`Aggregation`, applied
+    to those units; each is ``NaN`` on an empty denominator.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    satisfied: int = Field(ge=0)
+    violated: int = Field(ge=0)
+    undecidable: int = Field(ge=0)
+    strict: float
+    lenient: float
+    scoped: float
+    counted: list[str] = Field(
+        description="Constraints whose activity judgements are in the counts."
+    )
+    not_counted: list[str] = Field(
+        description="Applicable verdicts with no element breakdown, as "
+        "'constraint_id (STATE)'. NOT_APPLICABLE verdicts are omitted, as "
+        "they are from every denominator."
+    )
+
+
+def aggregate_elements(report: Report) -> ElementAggregation:
+    """Count activity-level judgements across a report's verdicts.
+
+    The report is only read, never modified.
+    """
+    counts: Counter[VerdictState] = Counter()
+    counted: list[str] = []
+    not_counted: list[str] = []
+    for verdict in report.verdicts:
+        states = verdict.evidence.element_states
+        if states is None:
+            if verdict.state is not VerdictState.NOT_APPLICABLE:
+                not_counted.append(f"{verdict.constraint_id} ({verdict.state.value})")
+            continue
+        counted.append(verdict.constraint_id)
+        counts.update(states.values())
+
+    satisfied = counts[VerdictState.SATISFIED]
+    violated = counts[VerdictState.VIOLATED]
+    undecidable = counts[VerdictState.UNDECIDABLE]
+    judged = satisfied + violated + undecidable
+    return ElementAggregation(
+        satisfied=satisfied,
+        violated=violated,
+        undecidable=undecidable,
+        strict=_ratio(satisfied, judged),
+        lenient=_ratio(satisfied + undecidable, judged),
+        scoped=_ratio(satisfied, satisfied + violated),
+        counted=counted,
+        not_counted=not_counted,
     )

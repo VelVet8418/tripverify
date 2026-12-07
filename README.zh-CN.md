@@ -43,22 +43,26 @@ for v in verify_all(plan):
 ```
 
 ```
+NOT_APPLICABLE   budget_conformance
 UNDECIDABLE      budget_total
 SATISFIED        logical_consistency
+UNDECIDABLE      opening_hours
 VIOLATED         temporal_consistency
 UNDECIDABLE      transit_feasibility
 ```
 
-三种不同的答案，其中只有一个是「不」。
+四种不同的答案，其中只有一个是「不」。
 
 - **`VIOLATED`** —— 09:00–12:00 与 11:00–13:00 重叠。一个人不可能同时出现在两
   个地方。这是计划里真实存在的缺陷。
 - **`UNDECIDABLE`**（预算）—— 寺庙没有标价。已知的 35 低于 300，所以总额
   *可能* 够，也可能不够。没人知道。
-- **`UNDECIDABLE`**（交通）—— 没有配置路径规划 provider，任何一段行程都没有
-  通行时间。
+- **`UNDECIDABLE`**（营业时间、交通）—— 没有配置 `poi` 表，也没有路径规划
+  provider，所以既没有营业窗口，也没有通行时间可比。
+- **`NOT_APPLICABLE`**（`budget_conformance`）—— 这个检查比较的是花费与*题目*给
+  出的上限，而这里没有传入上限。行程自己写的 `budget` 归 `budget_total` 管。
 
-据我们所知，其他行程检查器在最后这两种情况下都必须选 *通过* 或 *失败*。两种
+据我们所知，其他行程检查器在这三条 `UNDECIDABLE` 上都必须选 *通过* 或 *失败*。两种
 选择都是错的，而且各自错在会污染你用它测出来的一切结果。
 
 ## 功能索引
@@ -154,7 +158,7 @@ flowchart TD
 分母里扔掉。
 
 **「部分证据已经足以定论」就是 `VIOLATED` 压过 `UNDECIDABLE` 的原因。** 费用非
-负，所以 *已知* 价格之和是真实总额的一个下界：一旦这个下界本身就超了上限，那么
+负（负的费用破坏了这个前提，会被报为 `ERROR` 而不是绕过去推理），所以 *已知* 价格之和是真实总额的一个下界：一旦这个下界本身就超了上限，那么
 给未标价的项目填任何价格都救不回预算。反方向的推断不成立——已知小计低于上限什
 么也证明不了——所以那种情况留在 `UNDECIDABLE`，不被美化成 `SATISFIED`。
 
@@ -172,6 +176,28 @@ scoped            1.0000   (UNDECIDABLE excluded from denominator)
 ```
 
 如果一个排行榜只报一个数字却不说用的是哪种口径，那这个数字跟任何东西都不可比。
+
+### 两种粒度
+
+上面三种口径每个约束只算一次判定，于是分不出「15 个景点里 1 个闭馆后才去」和
+「15 个里 8 个闭馆后才去」：两者都是一个 `VIOLATED`。所以报告同时按*活动*计数：
+
+```
+element level (one judgement per activity, activity-scope constraints only):
+  counts            14 satisfied, 1 violated, 0 undecidable
+  strict            0.9333
+```
+
+只有逐活动判定的约束能这样计数，并且每个约束在类上自己声明：`opening_hours`、
+`logical_consistency`、`temporal_consistency`、`transit_feasibility` 为
+`scope = "activity"`；两个预算约束与 `required_poi` 为 `scope = "plan"`——它们没有
+逐活动的通过与不通过。活动粒度的判定在 `evidence.element_states` 里列出每个被判定
+活动各自的状态；若这些状态折叠后与判定本身不一致，内核直接把它改判为 `ERROR`。
+**计数来自检查器自己的声明，而不是汇总结果的人去猜。**
+
+单位始终是活动。三个相互重叠的活动计 3，而不是 3 个重叠对；一段时间不够的交通
+同时标记它两端的活动。无法逐活动计数的判定列在 `not counted` 里，不会从分母中悄悄
+消失。
 
 ## 流水线
 

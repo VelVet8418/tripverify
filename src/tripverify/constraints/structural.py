@@ -70,6 +70,7 @@ class LogicalConsistency(Constraint):
     """No two activities may occupy the identical interval on the same day."""
 
     constraint_id = "logical_consistency"
+    scope = "activity"
 
     def check(
         self, plan: Plan, providers: Mapping[str, Provider]
@@ -112,6 +113,21 @@ class LogicalConsistency(Constraint):
             (group for group in slots.values() if len(group) > 1),
             key=lambda g: g[0],
         )
+        # Each judged activity's own state. Only activities sharing a day with
+        # another are judged at all; a lone activity on its day can clash with
+        # nothing and is not counted. An untimed activity carries the doubt
+        # about whether it collides, not the timed ones beside it.
+        judged = sorted(i for d in comparable_days for i in by_day[d])
+        clashing = {i for group in clashes for i in group}
+        missing = set(unknown)
+        element_states: dict[int, VerdictState] = {}
+        for i in judged:
+            if i in clashing:
+                element_states[i] = VerdictState.VIOLATED
+            elif i in missing:
+                element_states[i] = VerdictState.UNDECIDABLE
+            else:
+                element_states[i] = VerdictState.SATISFIED
         if clashes:
             # Boundary order: a definite violation outranks unknown-time
             # pairs. Partial evidence already settles the question.
@@ -133,7 +149,8 @@ class LogicalConsistency(Constraint):
                 VerdictState.VIOLATED,
                 elements,
                 source_values,
-                "A traveller cannot be in two activities at once: "
+                element_states=element_states,
+                rationale="A traveller cannot be in two activities at once: "
                 + "; ".join(descriptions)
                 + ". (Note this is simultaneity, not repetition: the same POI "
                 "at two different times would be legal.)",
@@ -149,7 +166,8 @@ class LogicalConsistency(Constraint):
                 VerdictState.UNDECIDABLE,
                 sorted(unknown),
                 source_values,
-                "Cannot assert consistency: "
+                element_states=element_states,
+                rationale="Cannot assert consistency: "
                 f"{len(unknown)} activity(ies) sharing a day with others "
                 "have no complete start/end time, so an identical-interval "
                 "collision can neither be confirmed nor ruled out. Reporting "
@@ -158,13 +176,14 @@ class LogicalConsistency(Constraint):
 
         return self._verdict(
             VerdictState.SATISFIED,
-            sorted(i for d in comparable_days for i in by_day[d]),
+            judged,
             dict(
                 _describe(i, plan.activities[i])
                 for d in sorted(comparable_days)
                 for i in by_day[d]
             ),
-            "Every activity sharing a day with another has a complete time "
+            element_states=element_states,
+            rationale="Every activity sharing a day with another has a complete time "
             "interval, and no two of them are identical. Repeat visits to "
             "one POI at different times are not contradictions.",
         )
@@ -175,6 +194,7 @@ class LogicalConsistency(Constraint):
         elements: list[int],
         source_values: dict[str, str],
         rationale: str,
+        element_states: dict[int, VerdictState] | None = None,
     ) -> Verdict:
         return Verdict(
             constraint_id=self.constraint_id,
@@ -184,6 +204,7 @@ class LogicalConsistency(Constraint):
                 source_values=source_values,
                 rationale=rationale,
                 provider_version=None,
+                element_states=element_states,
             ),
         )
 

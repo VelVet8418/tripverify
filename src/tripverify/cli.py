@@ -108,7 +108,12 @@ from typing import TYPE_CHECKING, Any, Final, NoReturn
 from pydantic import ValidationError
 
 from tripverify.adapters import ADAPTERS
-from tripverify.aggregate import Aggregation, aggregate
+from tripverify.aggregate import (
+    Aggregation,
+    ElementAggregation,
+    aggregate,
+    aggregate_elements,
+)
 from tripverify.constraints.base import Constraint, default_constraints, verify_all
 from tripverify.hashing import ruleset_sha256
 from tripverify.models import Plan
@@ -545,6 +550,20 @@ def _aggregation_payload(agg: Aggregation) -> dict[str, Any]:
     }
 
 
+def _element_payload(elem: ElementAggregation) -> dict[str, Any]:
+    return {
+        "unit": "one (constraint, activity) judgement",
+        "satisfied": elem.satisfied,
+        "violated": elem.violated,
+        "undecidable": elem.undecidable,
+        "strict": _jsonable_rate(elem.strict),
+        "lenient": _jsonable_rate(elem.lenient),
+        "scoped": _jsonable_rate(elem.scoped),
+        "counted": elem.counted,
+        "not_counted": elem.not_counted,
+    }
+
+
 def _format_rate(value: float) -> str:
     return "n/a" if math.isnan(value) else f"{value:.4f}"
 
@@ -560,6 +579,7 @@ def _render_json(
         "lost_fields": lost,
         "verdicts": [verdict.model_dump(mode="json") for verdict in report.verdicts],
         "aggregation": _aggregation_payload(agg),
+        "element_aggregation": _element_payload(aggregate_elements(report)),
         "exit_code": exit_code,
     }
     return json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
@@ -597,6 +617,21 @@ def _render_text(
             f"  decidability      {_format_rate(agg.decidability_rate)}",
             f"  error_rate        {_format_rate(agg.error_rate)}",
             f"  run_valid         {agg.run_valid}",
+            "",
+        ]
+    )
+    elem = aggregate_elements(report)
+    lines.extend(
+        [
+            "element level (one judgement per activity, activity-scope "
+            "constraints only):",
+            f"  counts            {elem.satisfied} satisfied, "
+            f"{elem.violated} violated, {elem.undecidable} undecidable",
+            f"  strict            {_format_rate(elem.strict)}",
+            f"  lenient           {_format_rate(elem.lenient)}",
+            f"  scoped            {_format_rate(elem.scoped)}",
+            "  not counted       "
+            + (", ".join(elem.not_counted) if elem.not_counted else "(none)"),
             "",
             f"exit code: {exit_code}",
         ]

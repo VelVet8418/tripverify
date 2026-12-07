@@ -14,9 +14,10 @@ The first two are carried by :class:`Verdict`, the remaining four by
 from __future__ import annotations
 
 import enum
+from collections.abc import Iterable
 from typing import Any, Final
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 __all__ = [
     "SEMANTICS_VERSION",
@@ -24,10 +25,17 @@ __all__ = [
     "Report",
     "Verdict",
     "VerdictState",
+    "fold_states",
 ]
 
 #: Version of the judgement semantics, independent of the package version.
-SEMANTICS_VERSION: Final[str] = "semantics-v1"
+#:
+#: ``semantics-v1.1`` adds :attr:`Evidence.element_states` and the ``scope``
+#: declaration on constraints. It is a strict extension: every plan-level
+#: verdict -- state, ``elements``, ``source_values``, ``rationale`` -- is what
+#: ``semantics-v1`` produced for the same input. A v1 report is a v1.1 report
+#: with no element-level breakdown.
+SEMANTICS_VERSION: Final[str] = "semantics-v1.1"
 
 
 class VerdictState(enum.StrEnum):
@@ -72,6 +80,58 @@ class Evidence(BaseModel):
         default=None,
         description="Version string of the provider consulted, if any.",
     )
+    element_states: dict[int, VerdictState] | None = Field(
+        default=None,
+        description="Activity index -> that activity's own judgement, for "
+        "every activity the checker judged. Present only on SATISFIED, "
+        "VIOLATED and UNDECIDABLE verdicts of constraints whose scope is "
+        "'activity'; None everywhere else. The verdict's state is always "
+        "fold_states() of these values.",
+    )
+
+    @field_validator("element_states")
+    @classmethod
+    def _element_states_are_foldable(
+        cls, value: dict[int, VerdictState] | None
+    ) -> dict[int, VerdictState] | None:
+        # None means "no breakdown"; an empty dict would mean "a breakdown of
+        # nothing", which is the vacuous claim the library refuses. ERROR and
+        # NOT_APPLICABLE describe a run or a plan, never one activity.
+        if value is not None:
+            fold_states(value.values())
+        return value
+
+
+def fold_states(states: Iterable[VerdictState]) -> VerdictState:
+    """Combine per-element judgements into one verdict state.
+
+    A demonstrated violation anywhere decides the whole; otherwise any element
+    lacking data leaves the whole undecided; otherwise every element held.
+    This is the rule the activity-scope checkers already apply to their own
+    visits, legs and pairs, stated once so it can be checked from outside.
+
+    Only ``SATISFIED``, ``VIOLATED`` and ``UNDECIDABLE`` may be folded, and at
+    least one must be given: an empty element set is not evidence of
+    anything, and folding it to ``SATISFIED`` is the vacuous pass this library
+    refuses everywhere else.
+    """
+    seen = set(states)
+    if not seen:
+        raise ValueError("cannot fold an empty set of element states")
+    foldable = {
+        VerdictState.SATISFIED,
+        VerdictState.VIOLATED,
+        VerdictState.UNDECIDABLE,
+    }
+    stray = seen - foldable
+    if stray:
+        names = ", ".join(sorted(s.value for s in stray))
+        raise ValueError(f"element states must be decided or undecidable, got {names}")
+    if VerdictState.VIOLATED in seen:
+        return VerdictState.VIOLATED
+    if VerdictState.UNDECIDABLE in seen:
+        return VerdictState.UNDECIDABLE
+    return VerdictState.SATISFIED
 
 
 _UNSET: Final[Any] = object()

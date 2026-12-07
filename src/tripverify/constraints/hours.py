@@ -265,6 +265,7 @@ class OpeningHours(Constraint):
     """Every visit must fall inside the POI's published opening window."""
 
     constraint_id = "opening_hours"
+    scope = "activity"
 
     def check(self, plan: Plan, providers: Mapping[str, Provider]) -> Verdict:
         activities = plan.activities
@@ -286,6 +287,9 @@ class OpeningHours(Constraint):
             return self._verdict(
                 VerdictState.UNDECIDABLE,
                 elements=list(range(len(activities))),
+                element_states=dict.fromkeys(
+                    range(len(activities)), VerdictState.UNDECIDABLE
+                ),
                 rationale=(
                     f"No provider named {POI_PROVIDER!r} is configured, so no "
                     f"published opening hours are available for any of the "
@@ -484,6 +488,7 @@ class OpeningHours(Constraint):
         return self._verdict(
             state,
             elements=[v.index for v in reported],
+            element_states={v.index: v.state for v in visits},
             rationale=". ".join([headline, *(v.reason for v in reported)]) + ".",
             source_values=source_values,
             provider_version=_provider_version(provider),
@@ -499,6 +504,7 @@ class OpeningHours(Constraint):
         rationale: str,
         source_values: dict[str, str] | None = None,
         provider_version: str | None = None,
+        element_states: dict[int, VerdictState] | None = None,
     ) -> Verdict:
         return Verdict(
             constraint_id=self.constraint_id,
@@ -508,6 +514,7 @@ class OpeningHours(Constraint):
                 source_values=source_values or {},
                 rationale=rationale,
                 provider_version=provider_version,
+                element_states=element_states,
             ),
         )
 

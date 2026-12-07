@@ -112,6 +112,7 @@ class TemporalConsistency(Constraint):
     """Activities must occupy non-overlapping, individually possible windows."""
 
     constraint_id = "temporal_consistency"
+    scope = "activity"
 
     def check(
         self, plan: Plan, providers: Mapping[str, Provider]
@@ -161,7 +162,9 @@ class TemporalConsistency(Constraint):
         overlaps = self._find_overlaps(windows)
 
         if malformed or overlaps:
-            return self._violated(malformed, overlaps, source_values)
+            return self._violated(
+                malformed, overlaps, untimed, len(activities), source_values
+            )
 
         if untimed:
             missing = ", ".join(
@@ -171,6 +174,7 @@ class TemporalConsistency(Constraint):
             return self._verdict(
                 VerdictState.UNDECIDABLE,
                 elements=untimed,
+                element_states=_element_states(len(activities), set(), untimed),
                 source_values=source_values,
                 rationale=(
                     f"{len(untimed)} of {len(activities)} activities lack a "
@@ -187,6 +191,7 @@ class TemporalConsistency(Constraint):
         return self._verdict(
             VerdictState.SATISFIED,
             elements=list(range(len(activities))),
+            element_states=_element_states(len(activities), set(), []),
             source_values=source_values,
             rationale=(
                 f"All {len(windows)} activities carry a start and an end, "
@@ -281,6 +286,8 @@ class TemporalConsistency(Constraint):
         self,
         malformed: list[tuple[int, str]],
         overlaps: list[tuple[_Window, _Window]],
+        untimed: list[int],
+        activity_count: int,
         source_values: dict[str, str],
     ) -> Verdict:
         reasons: list[str] = []
@@ -300,6 +307,7 @@ class TemporalConsistency(Constraint):
         return self._verdict(
             VerdictState.VIOLATED,
             elements=sorted(touched),
+            element_states=_element_states(activity_count, touched, untimed),
             source_values=source_values,
             rationale=(
                 "Temporal self-consistency fails: "
@@ -318,6 +326,7 @@ class TemporalConsistency(Constraint):
         elements: list[int],
         source_values: dict[str, str],
         rationale: str,
+        element_states: dict[int, VerdictState] | None = None,
     ) -> Verdict:
         return Verdict(
             constraint_id=self.constraint_id,
@@ -327,5 +336,36 @@ class TemporalConsistency(Constraint):
                 source_values=source_values,
                 rationale=rationale,
                 provider_version=None,  # judged from the plan alone
+                element_states=element_states,
             ),
         )
+
+
+def _element_states(
+    activity_count: int, violated: set[int], untimed: list[int]
+) -> dict[int, VerdictState]:
+    """Each activity's own state, counting activities rather than pairs.
+
+    An activity is VIOLATED when it belongs to an overlapping pair or has an
+    impossible window, UNDECIDABLE when its own start or end is missing, and
+    SATISFIED otherwise. Three mutually overlapping activities therefore
+    count three, and two overlapping beside one clean activity count two:
+    the unit is the activity, as for every other activity-scope checker,
+    never the number of overlapping pairs.
+
+    Uncertainty is attributed to the activity whose facts are missing. A
+    timed activity that conflicts with nothing known is SATISFIED even
+    though an untimed neighbour might, once placed, collide with it; the
+    neighbour carries that doubt, and the plan-level verdict still reports
+    the whole as UNDECIDABLE.
+    """
+    missing = set(untimed)
+    states: dict[int, VerdictState] = {}
+    for i in range(activity_count):
+        if i in violated:
+            states[i] = VerdictState.VIOLATED
+        elif i in missing:
+            states[i] = VerdictState.UNDECIDABLE
+        else:
+            states[i] = VerdictState.SATISFIED
+    return states

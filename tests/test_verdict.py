@@ -172,8 +172,10 @@ def test_report_carries_semantics_version() -> None:
     assert r.ruleset_sha256 == "0" * 64
 
 
-def test_semantics_version_constant_is_semantics_v1() -> None:
-    assert SEMANTICS_VERSION == "semantics-v1"
+def test_semantics_version_constant_is_semantics_v1_1() -> None:
+    # v1.1 = v1 plus element_states and the scope contract. Pinned so that a
+    # change to the semantics cannot ship without a deliberate edit here.
+    assert SEMANTICS_VERSION == "semantics-v1.1"
 
 
 def test_report_defaults_to_the_module_semantics_version() -> None:

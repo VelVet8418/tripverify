@@ -43,23 +43,29 @@ for v in verify_all(plan):
 ```
 
 ```
+NOT_APPLICABLE   budget_conformance
 UNDECIDABLE      budget_total
 SATISFIED        logical_consistency
+UNDECIDABLE      opening_hours
 VIOLATED         temporal_consistency
 UNDECIDABLE      transit_feasibility
 ```
 
-Three different answers, and only one of them is "no".
+Four different answers, and only one of them is "no".
 
 - **`VIOLATED`** — 09:00–12:00 and 11:00–13:00 overlap. You cannot be in two
   places at once. This is a real defect in the plan.
 - **`UNDECIDABLE`** (budget) — the temple has no price. The known 35 is under
   300, so the total *might* fit, or might not. Nobody knows.
-- **`UNDECIDABLE`** (transit) — no routing provider is configured, so no
-  travel time exists for any leg.
+- **`UNDECIDABLE`** (opening hours, transit) — no `poi` table and no routing
+  provider are configured, so no opening window and no travel time exist to
+  compare against.
+- **`NOT_APPLICABLE`** (`budget_conformance`) — that check compares spending
+  with a limit the *query* imposed, and none was passed in. The plan's own
+  `budget` is `budget_total`'s business.
 
 Every other itinerary checker we are aware of has to pick *pass* or *fail* for
-those last two. Both choices are wrong, and each is wrong in a way that
+the three `UNDECIDABLE` lines. Both choices are wrong, and each is wrong in a way that
 corrupts whatever you measure with it.
 
 ## Feature index
@@ -160,7 +166,8 @@ that in `UNDECIDABLE` would let the scoped convention drop it from the
 denominator entirely.
 
 **"Partial evidence already decisive" is why `VIOLATED` outranks
-`UNDECIDABLE`.** Costs are non-negative, so the sum of the *known* prices is a
+`UNDECIDABLE`.** Costs are non-negative (a negative cost breaks that premise,
+and is reported as `ERROR` rather than reasoned around), so the sum of the *known* prices is a
 lower bound on the true total: once that bound alone exceeds the limit, no
 price for the unpriced items brings the plan back under budget. The mirror
 inference is unsound — a known subtotal under the limit proves nothing — so
@@ -182,6 +189,34 @@ scoped            1.0000   (UNDECIDABLE excluded from denominator)
 
 If a leaderboard reports one number without saying which convention it used,
 that number is not comparable to anything.
+
+### Two granularities
+
+The three conventions above count one judgement per constraint. That cannot
+tell a plan that visits one museum after closing from a plan that does it
+eight times out of fifteen: both are a single `VIOLATED`. So the report also
+counts one judgement per *activity*:
+
+```
+element level (one judgement per activity, activity-scope constraints only):
+  counts            14 satisfied, 1 violated, 0 undecidable
+  strict            0.9333
+```
+
+Only constraints that judge activity by activity can be counted this way, and
+each one says so in its class: `scope = "activity"` for `opening_hours`,
+`logical_consistency`, `temporal_consistency` and `transit_feasibility`;
+`scope = "plan"` for the budget checks and `required_poi`, where there is no
+per-activity pass or fail. An activity-scope verdict lists every judged
+activity with its own state in `evidence.element_states`, and the kernel
+rejects as `ERROR` any verdict whose breakdown does not fold back to its own
+state. The count is a property of the checker's declaration, never a guess
+made by whoever aggregates the results.
+
+The unit is the activity throughout. Three mutually overlapping visits count
+three, not three overlapping pairs; a transit leg that is too short marks both
+of its ends. What cannot be counted per activity is listed under
+`not counted` instead of disappearing from the denominator.
 
 ## The pipeline
 

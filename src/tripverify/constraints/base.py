@@ -33,15 +33,16 @@ import abc
 import logging
 from collections.abc import Mapping, Sequence
 from importlib.metadata import entry_points
-from typing import Final
+from typing import ClassVar, Final, Literal, get_args
 
 from tripverify.models import Plan
 from tripverify.providers import Provider
-from tripverify.verdict import Evidence, Verdict, VerdictState
+from tripverify.verdict import Evidence, Verdict, VerdictState, fold_states
 
 __all__ = [
     "ENTRY_POINT_GROUP",
     "Constraint",
+    "Scope",
     "default_constraints",
     "registry",
     "run_constraint",
@@ -54,6 +55,17 @@ _log = logging.getLogger(__name__)
 ENTRY_POINT_GROUP: Final[str] = "tripverify.constraints"
 
 _NO_PROVIDERS: Final[Mapping[str, Provider]] = {}
+
+#: The granularity at which a constraint judges a plan. See
+#: :attr:`Constraint.scope`.
+Scope = Literal["plan", "activity"]
+
+_SCOPES: Final[frozenset[str]] = frozenset(get_args(Scope))
+
+#: Verdict states that carry an element-level breakdown under ``"activity"``.
+_ELEMENT_STATES: Final[frozenset[VerdictState]] = frozenset(
+    {VerdictState.SATISFIED, VerdictState.VIOLATED, VerdictState.UNDECIDABLE}
+)
 
 
 class Constraint(abc.ABC):
@@ -71,6 +83,23 @@ class Constraint(abc.ABC):
 
     #: Stable identifier, echoed into every verdict this constraint produces.
     constraint_id: str = ""
+
+    #: Whether the verdict is one judgement about the plan as a whole
+    #: (``"plan"``) or one judgement per activity folded into a verdict
+    #: (``"activity"``).
+    #:
+    #: An ``"activity"`` checker must put every activity it judged, with that
+    #: activity's own state, into :attr:`Evidence.element_states`, and its
+    #: verdict state must be :func:`~tripverify.verdict.fold_states` of those
+    #: values. A ``"plan"`` checker must leave ``element_states`` unset: a
+    #: budget or a set of required names has no per-activity pass or fail,
+    #: and the only honest count for it is one. :func:`run_constraint`
+    #: enforces both, turning a breach into ``ERROR``.
+    #:
+    #: The default is ``"plan"``, the coarser side, so that a new checker
+    #: that never thought about granularity cannot be counted element by
+    #: element on evidence that was never built for it.
+    scope: ClassVar[Scope] = "plan"
 
     @abc.abstractmethod
     def check(
@@ -155,6 +184,76 @@ def _malformed_verdict(constraint_id: str, returned: object) -> Verdict:
     )
 
 
+def _scope_breach(
+    constraint_id: str, instance: object, verdict: Verdict, plan: Plan
+) -> Verdict | None:
+    """An ``ERROR`` verdict if ``verdict`` breaks its scope contract, else None.
+
+    The element-level breakdown is a claim about the plan's activities, and a
+    count built on it is only as good as the claim. Checking it here, at the
+    boundary every verdict crosses, means the contract is a property of the
+    run rather than a hope about the plugins.
+    """
+    try:
+        scope: object = getattr(type(instance), "scope", "plan")
+    except BaseException:  # noqa: BLE001 - a metaclass attribute is user code
+        scope = "<unreadable>"
+    states = verdict.evidence.element_states
+    problem: str | None = None
+    if scope not in _SCOPES:
+        problem = f"declares scope {scope!r}, which is neither 'plan' nor 'activity'"
+    elif scope == "plan" or verdict.state not in _ELEMENT_STATES:
+        if states is not None:
+            where = (
+                "a plan-scope constraint"
+                if scope == "plan"
+                else f"a {verdict.state.value} verdict"
+            )
+            problem = f"set element_states on {where}, where it must be unset"
+    elif not states:
+        problem = (
+            f"is activity-scope but gave no element_states on a "
+            f"{verdict.state.value} verdict"
+        )
+    else:
+        out_of_range = sorted(i for i in states if not 0 <= i < len(plan.activities))
+        if out_of_range:
+            problem = (
+                f"named activity indices {out_of_range} in element_states, "
+                f"outside a plan of {len(plan.activities)} activities"
+            )
+        else:
+            try:
+                folded = fold_states(states.values())
+            except ValueError as exc:
+                problem = f"gave element_states that cannot be folded ({exc})"
+            else:
+                if folded is not verdict.state:
+                    problem = (
+                        f"returned {verdict.state.value} while its element_states "
+                        f"fold to {folded.value}"
+                    )
+    if problem is None:
+        return None
+    return Verdict(
+        constraint_id=constraint_id,
+        state=VerdictState.ERROR,
+        evidence=Evidence(
+            elements=[],
+            source_values={
+                "contract": "scope",
+                "returned_state": verdict.state.value,
+            },
+            rationale=(
+                f"Constraint {constraint_id!r} {problem}. Isolated as ERROR "
+                f"(a contract breach is never UNDECIDABLE): an element-level "
+                f"count built on this verdict would be wrong."
+            ),
+            provider_version=None,
+        ),
+    )
+
+
 def run_constraint(
     constraint: Constraint | type[Constraint],
     plan: Plan,
@@ -166,7 +265,9 @@ def run_constraint(
     failure — an exception from the checker, an exception from a provider the
     checker pulled from, a constructor that refused to run, or a return value
     that is not a :class:`Verdict` — returns a synthesised ``ERROR`` verdict
-    whose evidence records the exception type and message.
+    whose evidence records the exception type and message. A verdict that
+    breaks its constraint's :attr:`~Constraint.scope` contract is likewise
+    replaced by ``ERROR``.
 
     ``BaseException`` is caught deliberately, not just ``Exception``: timeout
     and cancellation mechanisms signal through ``BaseException`` subclasses,
@@ -182,7 +283,8 @@ def run_constraint(
         return _error_verdict(identifier, exc)
     if not isinstance(result, Verdict):
         return _malformed_verdict(identifier, result)
-    return result
+    breach = _scope_breach(identifier, instance, result, plan)
+    return result if breach is None else breach
 
 
 # ---------------------------------------------------------------------------

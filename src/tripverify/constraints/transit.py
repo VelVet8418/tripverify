@@ -48,7 +48,7 @@ from typing import Any, Final
 from tripverify.constraints.base import Constraint
 from tripverify.models import Activity, Plan
 from tripverify.providers import NoData, Provider, ProviderValue
-from tripverify.verdict import Evidence, Verdict, VerdictState
+from tripverify.verdict import Evidence, Verdict, VerdictState, fold_states
 
 __all__ = ["TransitFeasibility"]
 
@@ -177,6 +177,7 @@ class TransitFeasibility(Constraint):
     """Every adjacent pair of stops must be reachable within the idle time."""
 
     constraint_id = "transit_feasibility"
+    scope = "activity"
 
     def check(
         self, plan: Plan, providers: Mapping[str, Provider]
@@ -201,6 +202,9 @@ class TransitFeasibility(Constraint):
             return self._verdict(
                 VerdictState.UNDECIDABLE,
                 elements=list(range(len(activities))),
+                element_states=dict.fromkeys(
+                    range(len(activities)), VerdictState.UNDECIDABLE
+                ),
                 rationale=(
                     f"No provider named {ROUTING_PROVIDER!r} is configured, so "
                     f"no travel time is available for any leg and feasibility "
@@ -366,6 +370,7 @@ class TransitFeasibility(Constraint):
         return self._verdict(
             state,
             elements=elements,
+            element_states=_activity_states(legs),
             rationale=rationale,
             source_values=source_values,
             provider_version=_provider_version(provider),
@@ -381,6 +386,7 @@ class TransitFeasibility(Constraint):
         rationale: str,
         source_values: dict[str, str] | None = None,
         provider_version: str | None = None,
+        element_states: dict[int, VerdictState] | None = None,
     ) -> Verdict:
         return Verdict(
             constraint_id=self.constraint_id,
@@ -390,8 +396,26 @@ class TransitFeasibility(Constraint):
                 source_values=source_values or {},
                 rationale=rationale,
                 provider_version=provider_version,
+                element_states=element_states,
             ),
         )
+
+
+def _activity_states(legs: Sequence[_LegResult]) -> dict[int, VerdictState]:
+    """Each activity's own state: the fold of the legs it is an endpoint of.
+
+    A leg joins two activities and is judged once; at activity granularity
+    both endpoints carry its outcome. An activity is VIOLATED if either of
+    its legs is, UNDECIDABLE if neither is violated but one is unknown, and
+    SATISFIED otherwise. Counting activities rather than legs keeps this
+    checker's unit the same as every other activity-scope checker's, so the
+    element counts of different constraints can be added.
+    """
+    incident: dict[int, list[VerdictState]] = {}
+    for leg in legs:
+        for idx in (leg.first, leg.second):
+            incident.setdefault(idx, []).append(leg.state)
+    return {idx: fold_states(states) for idx, states in sorted(incident.items())}
 
 
 def _provider_version(provider: Provider) -> str | None:

@@ -5,8 +5,9 @@
 > instead of being rounded to pass or fail.
 
 tripverify validates whether a travel itinerary satisfies constraints such as
-budget totals, temporal self-consistency, transit feasibility, logical
-contradictions and named must-visit POIs. The judgment kernel is deterministic:
+budget totals, budget limits imposed by a query, opening hours, temporal
+self-consistency, transit feasibility, logical contradictions and named
+must-visit POIs. The judgment kernel is deterministic:
 it calls no language model and makes no network request, so the same plan under
 the same ruleset version always yields the same verdicts.
 
@@ -22,6 +23,14 @@ the same ruleset version always yields the same verdicts.
 UNDECIDABLE is never silently folded into another state. Aggregate scores are
 always reported under three conventions (strict, lenient, scoped) because the
 choice of convention changes the ranking.
+
+Scores are reported at two granularities. Constraint level counts one
+judgement per constraint. Element level counts one judgement per activity,
+from `evidence.element_states`, and only for constraints that declare
+`scope = "activity"` (opening_hours, logical_consistency,
+temporal_consistency, transit_feasibility). The kernel turns a verdict that
+breaks this contract into ERROR. Verdicts that cannot be counted per activity
+are listed under `not_counted`.
 
 ## Why it exists
 
@@ -41,6 +50,7 @@ charges models for the harness's own gaps.
 
 CLI: `tripverify verify plan.json [--format json] [--constraints a,b]`
 Exit codes: 0 clean, 1 violated, 2 run not valid, 64 bad usage.
+`tripverify repair` adds 3: the solver and the checker disagree (our defect).
 
 ## Extending
 
