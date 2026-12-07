@@ -443,6 +443,23 @@ def _add_budget(
                 f"The cost ({cost.amount}) is not a finite number, which the "
                 "kernel treats as malformed data; it is left out of the sum.",
             )
+        elif cost.amount < 0:
+            # The kernel refuses to judge a total containing a negative cost:
+            # its lower-bound ruling rests on costs being non-negative, and one
+            # below zero withdraws that premise, so ``budget_total`` answers
+            # ERROR. This branch is the mirror of that refusal, and it was
+            # missing for a few hours after the kernel gained it -- long enough
+            # for the round-trip tests to find the gap. The solver summed the
+            # negative into the requirement, found it unsatisfiable and called
+            # the plan unrepairable, while the kernel was saying it could not
+            # judge the budget at all. Two statements of one rule, disagreeing.
+            incomparable.append(index)
+            exclude(
+                index,
+                f"The cost ({cost.amount}) is negative, which the kernel "
+                "treats as malformed data because its lower-bound ruling "
+                "rests on costs being non-negative; it is left out of the sum.",
+            )
         elif cost.currency != limit.currency:
             incomparable.append(index)
             exclude(
