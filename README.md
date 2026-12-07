@@ -218,6 +218,14 @@ three, not three overlapping pairs; a transit leg that is too short marks both
 of its ends. What cannot be counted per activity is listed under
 `not counted` instead of disappearing from the denominator.
 
+**Use the counts, not the rates, to compare two itineraries.** An element-level
+rate divides by the number of activities the itinerary itself chose, so adding
+four harmless stops dilutes one real mistake: three plans that each break
+exactly one opening time scored 0.9778, 0.9804 and 0.9825 purely in order of
+length. The rate answers "how much of *this* plan holds up", which is a fair
+question about one plan and a rigged one across plans. `satisfied`, `violated`
+and `undecidable` are reported next to the rates for exactly this reason.
+
 ## The pipeline
 
 ```mermaid

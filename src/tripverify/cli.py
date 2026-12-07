@@ -624,7 +624,8 @@ def _render_text(
     lines.extend(
         [
             "element level (one judgement per activity, activity-scope "
-            "constraints only):",
+            "constraints only; compare plans by the counts, not the rates --"
+            " a rate divides by the activity count this plan chose):",
             f"  counts            {elem.satisfied} satisfied, "
             f"{elem.violated} violated, {elem.undecidable} undecidable",
             f"  strict            {_format_rate(elem.strict)}",

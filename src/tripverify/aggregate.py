@@ -41,6 +41,12 @@ constraints declaring ``scope = "activity"`` provide and which
 :func:`~tripverify.constraints.base.run_constraint` checks before any verdict
 leaves the kernel.
 
+A rate at this granularity divides by the number of activities the plan itself
+chose, so it is a fair description of one plan and an unfair comparison
+between two: padding an itinerary with harmless activities dilutes a real
+violation. Compare plans by :attr:`ElementAggregation.violated` and its
+siblings, which is why the counts are reported alongside the rates.
+
 Verdicts without an element breakdown -- plan-scope constraints, ``ERROR``,
 and an expected constraint that was never registered -- cannot be counted per
 activity. They are not dropped silently: each is named in
