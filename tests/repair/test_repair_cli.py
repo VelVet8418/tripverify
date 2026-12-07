@@ -1050,3 +1050,32 @@ def test_a_model_that_disagrees_with_itself_is_an_internal_error(
     code, out, err = _run(["repair", str(_unfixable_file(tmp_path))], capsys)
     assert code == cli.EXIT_INTERNAL and out == ""
     assert "internal error" in err.lower() and "defective" in err.lower()
+
+
+def test_an_error_in_the_reverification_is_explained_not_left_bare(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ERROR beside "exit code: 0" needs a sentence; the other two states had one.
+
+    The footnote explained UNDECIDABLE and NOT_APPLICABLE -- "neither is a
+    failure" -- and said nothing about the one state that is not benign. A
+    reader saw ``[ERROR] budget_total`` next to a clean exit with no guidance
+    about which of the two to believe. Both are true: the repair is valid for
+    what it claims, and a constraint was never judged.
+    """
+    _stub_modelled(monkeypatch, VerdictState.ERROR, only="budget_total")
+    code, out, _ = _run(["repair", str(_clean_file(tmp_path))], capsys)
+    assert code == cli.EXIT_OK
+    assert "[ERROR]" in out
+    assert "ERROR is different" in out, out
+    assert "could not" in out and "never" in out
+
+
+def test_the_error_sentence_is_absent_when_nothing_errored(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The explanation is for a reader who can see an ERROR. Printing it
+    # unconditionally would describe a state the report does not contain.
+    _, out, _ = _run(["repair", str(_clean_file(tmp_path))], capsys)
+    assert "[ERROR]" not in out
+    assert "ERROR is different" not in out

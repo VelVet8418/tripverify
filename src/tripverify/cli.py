@@ -1830,6 +1830,27 @@ def _reverification_lines(r: _RepairReport) -> list[str]:
         lines.append(
             "  Neither is a failure; both are reported rather than dropped."
         )
+        if any(v.state is VerdictState.ERROR for v in trip.verdicts):
+            # The two benign states were explained and the one that is not
+            # was left to speak for itself, which put an unexplained [ERROR]
+            # next to "exit code: 0". ERROR is the state that says a checker
+            # was asked to judge and could not, so it is the one a reader most
+            # needs a sentence about.
+            lines.append(
+                "  ERROR is different: a checker was asked to judge and could "
+                "not, because the"
+            )
+            lines.append(
+                "  plan states something it cannot reason about -- a cost that "
+                "is not a cost, say."
+            )
+            lines.append(
+                "  The repair is still valid for what it claims, but that "
+                "constraint was never"
+            )
+            lines.append(
+                "  judged. See the warning above for which input caused it."
+            )
     else:
         names = ", ".join(trip.confirmed_by)
         lines.append(
